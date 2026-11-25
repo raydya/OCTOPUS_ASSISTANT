@@ -7,24 +7,38 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from scripts.tls_report_schedule import (  # noqa: E402
-    check_registration,
-    launch_state,
-    wait_for_removal,
-    write_configuration,
-)
-
 LABEL = "com.octopus.assistant.ve-session"
 INTERVAL_SECONDS = 1800
 REQUIRED_COMMANDS = ("ve", "node")
 RETRY_ATTEMPTS = 40
 RETRY_INTERVAL_SECONDS = 0.25
+
+
+def launch_state(service):
+    result = subprocess.run(
+        ["launchctl", "print", service], capture_output=True, text=True
+    )
+    state = {"registered": result.returncode == 0}
+    if result.returncode:
+        return state
+    # Only top-level fields are relevant. Never expose launchd's environment.
+    for line in result.stdout.splitlines():
+        if not line.startswith("\t") or line.startswith("\t\t"):
+            continue
+        key, separator, value = line.strip().partition(" = ")
+        if separator and key in {"path", "state"}:
+            state[key] = value
+        elif separator and key in {"pid", "runs", "last exit code"}:
+            try:
+                state[key.replace(" ", "_")] = int(value)
+            except ValueError:
+                pass
+    return state
 
 
 def owned_configuration(target):
@@ -42,6 +56,36 @@ def owned_configuration(target):
             or definition.get("ProgramArguments") != expected_arguments):
         raise SystemExit("已有同名任务属于其他项目或程序，未修改。")
     return definition
+
+
+def check_registration(state, previous, target):
+    if state["registered"] and (
+        previous is None or state.get("path") != str(target)
+    ):
+        raise SystemExit("同名任务已注册但没有可核验的项目配置，未修改。")
+
+
+def wait_for_removal(service):
+    for attempt in range(RETRY_ATTEMPTS):
+        if not launch_state(service)["registered"]:
+            return
+        if attempt + 1 < RETRY_ATTEMPTS:
+            time.sleep(RETRY_INTERVAL_SECONDS)
+    raise SystemExit("旧任务尚未退出，配置未覆盖；请稍后重试。")
+
+
+def write_configuration(target, definition):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(plistlib.dumps(definition))
+        temporary.chmod(0o600)
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def install(definition, domain, service, target):

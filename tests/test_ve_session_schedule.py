@@ -5,7 +5,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from scripts import tls_report_schedule as launch
 from scripts import ve_session_schedule as schedule
 
 DOMAIN = "gui/501"
@@ -18,7 +17,6 @@ def task(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setattr(schedule, "ROOT", root)
     monkeypatch.setattr(schedule, "RETRY_ATTEMPTS", 3)
-    monkeypatch.setattr(launch, "RETRY_ATTEMPTS", 3)
     monkeypatch.setattr(schedule.time, "sleep", Mock())
     target = tmp_path / "LaunchAgents" / f"{schedule.LABEL}.plist"
     definition = {
@@ -59,15 +57,12 @@ def test_install_same_registered_definition_does_not_restart_task(task, monkeypa
 
 def test_install_is_interval_based_and_never_requires_shanghai_timezone(task, monkeypatch):
     target, definition = task
-    timezone_check = Mock(side_effect=AssertionError("Interval jobs must not require a timezone"))
-    monkeypatch.setattr(launch, "require_timezone", timezone_check)
-    monkeypatch.setattr(launch, "system_timezone", lambda: "America/New_York")
+    monkeypatch.setenv("TZ", "America/New_York")
     pending = mock_launch(monkeypatch, target, [
         (["print", SERVICE], 1), (["bootstrap", DOMAIN, str(target)], 0),
     ])
     schedule.install(definition, DOMAIN, SERVICE, target)
     assert not pending
-    timezone_check.assert_not_called()
     assert plistlib.loads(target.read_bytes())["StartInterval"] == 1800
 
 
@@ -83,7 +78,7 @@ def test_install_and_stop_leave_foreign_configuration_untouched(task, monkeypatc
     elif foreign == "arguments":
         definition["ProgramArguments"].append("--unexpected-argument")
     else:
-        definition["Label"] = launch.LABEL
+        definition["Label"] = "com.other.task"
     existing(target, definition)
     run = Mock(side_effect=AssertionError("Must not mutate a foreign registered task"))
     monkeypatch.setattr(schedule.subprocess, "run", run)
@@ -152,6 +147,24 @@ def test_bootstrap_exhaustion_keeps_identifiable_config_without_restart_loop(tas
         schedule.install(definition, DOMAIN, SERVICE, target)
     assert not pending
     assert plistlib.loads(target.read_bytes()) == definition
+
+
+def test_failed_atomic_replacement_preserves_previous_configuration(task, monkeypatch):
+    target, definition = task
+    previous = {**definition, "StartInterval": 3600}
+    existing(target, previous)
+    original = target.read_bytes()
+
+    def fail_replace(source, destination):
+        assert source.parent == target.parent
+        assert destination == target
+        raise OSError("replacement failed")
+
+    monkeypatch.setattr(schedule.Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replacement failed"):
+        schedule.write_configuration(target, definition)
+    assert target.read_bytes() == original
+    assert list(target.parent.iterdir()) == [target]
 
 
 def test_changed_interval_waits_for_old_owned_task_before_replacement(task, monkeypatch):

@@ -239,35 +239,7 @@ SDK 处理 WSS 协议、分片与心跳；进程监督重连并限制获取连�
 
 运行结果和日志保存在 `.data/platform-services/`，不会提交本地认证或运行快照。文档由脚本生成，团队归属应在 Crane 修改。
 
-## 平台研发错误日志日报
-
-本机任务每天北京时间 **16:00** 统计截至当日 16:00 的最近 24 小时，将 `cn-shanghai / pro-jd-sh-service / error` 日志记录的 `topic` 字段与平台研发服务清单精确匹配，按错误机制归并。服务归属使用当日 Crane 清单，缺失或过期时自动刷新。
-
-每个错误类别附可复制的 TLS 查询语句、服务名与北京时间查询范围；有真实 swtid 时用它定位，否则使用日志中的错误特征。查询由 TLS 实际核验，定位信息不由模型生成。
-
-报告在[ERROR LOG 治理目录](https://atrenew.feishu.cn/wiki/Z7FUwrWH3ioGtPk3o41cUqojnvg)下按 `YYYY-MM-DD 平台研发错误日志日报` 创建。TLS 聚合给出错误量；代表日志结合 Grafana 指标及 Crane 发布记录分析原因和具体处置建议。模型使用 **gpt-6-sol / xhigh**，没有工具或执行生产变更的权限；没有因果证据的根因标为待核实。查询缺口、样本截断及分析覆盖范围会在文档中说明。
-
-```bash
-# 执行最近已结束的 16:00 日报窗口；同日成功后不会重复创建
-.venv/bin/python scripts/run_tls_error_report.py
-# 补齐或修订已发布的当天报告，更新原文档
-.venv/bin/python scripts/run_tls_error_report.py --republish
-# 仅采集与交叉核验，不调用模型、发布或通知
-.venv/bin/python scripts/run_tls_error_report.py --collect-only
-# 补跑指定已结束的日期
-.venv/bin/python scripts/run_tls_error_report.py --date 2026-10-21
-.venv/bin/python scripts/tls_report_schedule.py install
-.venv/bin/python scripts/tls_report_schedule.py status
-.venv/bin/python scripts/tls_report_schedule.py stop
-```
-
-采集和分析任务运行在宿主机，私信通知复用 Docker 中现有 Octopus 应用机器人，需保持 `app` 容器运行。要求本机用户登录、系统时区为 `Asia/Shanghai`，且 `ve >= 1.1.11`、`cockpit`、`lark-cli`、`docker` 和 Codex 现有认证可用。Grafana 使用本地 `.codex/config.toml` 中已配置的服务账号；不复制凭据到报告或定时任务。电脑休眠时，唤醒后补跑最近一个已结束窗口，不承诺补齐关机期间的所有日期。
-
-日报发布或更新成功后，机器人向绑定本人私信发送日期、统计及飞书文档链接；任务失败也发送简短状态。相同文档内容重复执行不重复提醒，失败后恢复成功可另行通知。通知失败不会抹掉文档已发布的状态，重跑只补通知；提交结果不明确时不盲目重发。
-
-运行状态、脱敏证据、定位查询、模型结论、私信及发布记录位于 `.data/tls-error-reports/`；`last-run.json` 和 `schedule.stderr.log` 用于排查。单机进程锁避免并发，失败保留中间结果供重跑；飞书提交结果不明确时先核对远端，避免重复建文档。更新已有报告时只更新本任务创建且未被人工修改的内容。
-
-### ve / TLS 登录态维护
+## ve / TLS 登录态维护
 
 独立的 macOS LaunchAgent 每 **30 分钟**执行一次轻量检查，用户登录或安装任务时也执行。先调用 `ve sts GetCallerIdentity --output off`，再调用 `ve volclog --region cn-shanghai doctor --online`，让官方 CLI 在需要时自动续期，并分别验证 ve 和 TLS 是否可用。任务不调用模型、不扫描错误日志，执行完退出；没有常驻轮询或失败后密集重试。
 
@@ -280,7 +252,7 @@ SDK 处理 WSS 协议、分片与心跳；进程监督重连并限制获取连�
 
 `ve` 与 `volclog` 的 Console Login 缓存相互独立：ve 续期失败时，TLS 仍可能正常查询。检查结果保存在 `.data/ve-session/last-run.json`，包含分别的状态、最近成功时间和 TLS 临时凭证到期时间；`healthy` 表示当次验证通过，`reauth_required` 表示需要恢复对应登录。仅保存经过筛选的状态，不读取或复制认证文件、AK/SK、token；定时任务沿用各 CLI 默认 profile。
 
-这不能保证授权永不失效。[TLS 官方认证说明](https://github.com/volcengine-tls/ve-tls-cli/blob/b451c506f24573dc0e71220e7ad15339ed7f04e4/docs/2-Authentication_zh.md)规定有效期以服务端返回为准，临近到期时才自动刷新；授权过期、撤销或刷新令牌被拒绝后，仍需本人通过对应 CLI 的登录流程重新授权。后台不会自动发起交互登录、切换账号或修改认证缓存。电脑关机、休眠、退出当前用户或断网期间不能保证检查按时运行；恢复联网运行后下一次检查重试。维护检查本身不发私信；若影响日报，沿用日报失败通知。
+这不能保证授权永不失效。[TLS 官方认证说明](https://github.com/volcengine-tls/ve-tls-cli/blob/b451c506f24573dc0e71220e7ad15339ed7f04e4/docs/2-Authentication_zh.md)规定有效期以服务端返回为准，临近到期时才自动刷新；授权过期、撤销或刷新令牌被拒绝后，仍需本人通过对应 CLI 的登录流程重新授权。后台不会自动发起交互登录、切换账号或修改认证缓存。电脑关机、休眠、退出当前用户或断网期间不能保证检查按时运行；恢复联网运行后下一次检查重试。维护检查本身不发私信。
 
 ## 接口
 
