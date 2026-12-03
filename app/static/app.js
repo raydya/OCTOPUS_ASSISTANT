@@ -321,7 +321,7 @@ function modelReviewContent(model) {
   const title = model.stale ? "此前的判断（已失效）" : model.source === "human" ? "你的处理决定" : "模型判断";
   content.append(el("h4", title));
   const risks = { low: "低", medium: "中", high: "高" };
-  content.append(el("p", `模型：${model.model || "gpt-6-sol"} · 思考强度：${model.reasoning_effort || "xhigh"}`, "muted"));
+  content.append(el("p", `模型：${model.model || "gemini-4-neon-high"} · 思考强度：${model.reasoning_effort || "high"}`, "muted"));
   if (model.feedback_pending) {
     content.append(el("p", "你的回复已收到，后台将重新核对当前审批。下方是此前的判断。", "review-explanation"));
   } else if (model.status === "failed" || model.error_code) {

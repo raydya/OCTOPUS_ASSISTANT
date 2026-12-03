@@ -1,4 +1,4 @@
-"""Provision only this project's isolated Codex runtime; never print credentials."""
+"""Provision only this project's isolated agy runtime; never print credentials."""
 
 from __future__ import annotations
 
@@ -12,23 +12,25 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.approval_model import read_token  # noqa: E402
-from app.codex_host import CODEX_VERSION, render_config  # noqa: E402
+from app.agy_host import AGY_VERSION, render_config  # noqa: E402
+from app.approval_model import MODEL, REASONING_EFFORT, read_token  # noqa: E402
 
 
 def setup(root: Path = PROJECT_ROOT, *, auth_source: Path | None = None, binary: str | None = None):
-    auth_source = auth_source or Path.home() / ".codex" / "auth.json"
-    binary = binary or os.environ.get("CODEX_DECISION_BINARY") or shutil.which("codex")
+    if auth_source is None and sys.platform == "darwin":
+        auth_source = Path.home() / "Library" / "Keychains"
+    binary = binary or os.environ.get("AGY_DECISION_BINARY") or shutil.which("agy")
     if not binary:
-        raise ValueError("Codex is unavailable")
+        raise ValueError("agy is unavailable")
     version = subprocess.run(
         [binary, "--version"], capture_output=True, text=True, check=True, timeout=10
     )
-    if version.stdout.strip() != f"codex-cli {CODEX_VERSION}":
-        raise ValueError("Unverified Codex version")
-    if not auth_source.is_file() or auth_source.is_symlink():
-        raise ValueError("Existing ChatGPT login is unavailable")
-    auth_source = auth_source.resolve()
+    if version.stdout.strip() != AGY_VERSION:
+        raise ValueError("Unverified agy version")
+    if auth_source is not None:
+        if not auth_source.is_dir() or auth_source.is_symlink():
+            raise ValueError("Existing macOS Keychains directory is unavailable")
+        auth_source = auth_source.resolve()
     data = root / ".data"
     runtime = data / "model-runtime"
     home = runtime / "home"
@@ -40,18 +42,31 @@ def setup(root: Path = PROJECT_ROOT, *, auth_source: Path | None = None, binary:
         directory.chmod(0o700)
     if any(workspace.iterdir()):
         raise ValueError("Model workspace must remain empty")
-    link = home / "auth.json"
-    if link.is_symlink():
-        if link.resolve() != auth_source:
-            raise ValueError("Unexpected authentication source")
-    elif link.exists():
-        raise ValueError("Authentication path is already occupied")
-    else:
-        link.symlink_to(auth_source)
-    config = home / "config.toml"
+    if (home / ".gemini").exists():
+        raise ValueError("Unexpected persistent agy state in isolated home")
+    # Clean up legacy Codex config/auth links if migrating an existing runtime directory.
+    for legacy in ("auth.json", "config.toml"):
+        legacy_path = home / legacy
+        if legacy_path.is_symlink() or legacy_path.is_file():
+            legacy_path.unlink()
+    if auth_source is not None:
+        library = home / "Library"
+        if library.is_symlink():
+            raise ValueError("Runtime Library directory must not be a symlink")
+        library.mkdir(mode=0o700, exist_ok=True)
+        library.chmod(0o700)
+        link = library / "Keychains"
+        if link.is_symlink():
+            if link.resolve() != auth_source:
+                raise ValueError("Unexpected authentication source")
+        elif link.exists():
+            raise ValueError("Authentication path is already occupied")
+        else:
+            link.symlink_to(auth_source)
+    config = home / "settings.json"
     if config.is_symlink():
         raise ValueError("Configuration must not be a symlink")
-    config.write_text(render_config(workspace), encoding="utf-8")
+    config.write_text(render_config(), encoding="utf-8")
     config.chmod(0o600)
     token = data / "model-token"
     if token.is_symlink():
@@ -71,7 +86,7 @@ if __name__ == "__main__":
         setup()
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SystemExit(
-            "模型配置失败：请确认 Codex 0.163.0 已登录，且 .data/model-runtime 为本项目的独立目录。"
+            f"模型配置失败：请确认 agy {AGY_VERSION} 已登录，且 .data/model-runtime 为本项目的独立目录。"
         ) from None
-    print("已配置本项目的隔离模型服务：gpt-6-sol / xhigh；现有 ChatGPT 登录仅供独立模型进程使用。")
-    print("启动：.venv/bin/python -m app.codex_host")
+    print(f"已配置本项目的隔离模型服务：{MODEL} / {REASONING_EFFORT}；现有 Antigravity 登录仅供独立模型进程使用。")
+    print("启动：.venv/bin/python -m app.agy_host")

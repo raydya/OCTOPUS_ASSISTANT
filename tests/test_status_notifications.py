@@ -199,7 +199,7 @@ def add_human_review(system, task_id="task_1"):
             "reasons": ["申请缺少验收结论。"], "questions": ["验收是否已经完成？"],
             "missing_evidence": ["验收结论"], "evidence": [],
             "assessment_id": assessment_id, "task_id": task_id,
-            "snapshot_hash": snapshot, "model": "gpt-6-sol", "reasoning_effort": "xhigh",
+            "snapshot_hash": snapshot, "model": "gemini-4-neon-high", "reasoning_effort": "high",
         }
         db.add(ApprovalInstance(
             instance_code=task.instance_code, raw=detail, synced_at=system.clock.now,
@@ -207,7 +207,7 @@ def add_human_review(system, task_id="task_1"):
         db.add(ModelAssessment(
             id=assessment_id, cache_key=assessment_id, task_id=task_id,
             instance_code=task.instance_code, owner_open_id="ou_owner", snapshot_hash=snapshot,
-            model="gpt-6-sol", reasoning_effort="xhigh", prompt_version="approval-v1",
+            model="gemini-4-neon-high", reasoning_effort="high", prompt_version="approval-v1",
             status="complete", result=deepcopy(judgment), usage={},
             created_at=system.clock.now, updated_at=system.clock.now,
         ))

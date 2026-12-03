@@ -29,8 +29,8 @@ def result(**changes):
         "questions": [],
         "evidence": [{"source": "detail", "quote": "项目例会"}],
         "missing_evidence": [],
-        "model": "gpt-6-sol",
-        "reasoning_effort": "xhigh",
+        "model": "gemini-4-neon-high",
+        "reasoning_effort": "high",
         **changes,
     }
 
@@ -40,8 +40,8 @@ def config(tmp_path, **changes):
     token.write_text("a" * 64)
     return SimpleNamespace(
         approval_model_enabled=True,
-        approval_model="gpt-6-sol",
-        approval_model_reasoning_effort="xhigh",
+        approval_model="gemini-4-neon-high",
+        approval_model_reasoning_effort="high",
         approval_model_url="http://127.0.0.1:8181",
         approval_model_token_file=str(token),
         approval_model_timeout_seconds=180,
@@ -66,8 +66,8 @@ def test_client_submits_only_material_and_validates_attested_result(tmp_path):
 
 
 @pytest.mark.parametrize("changes", [
-    {"model": "gpt-6.1-sol"},
-    {"reasoning_effort": "high"},
+    {"model": "gemini-4-neon-xhigh"},
+    {"reasoning_effort": "medium"},
     {"risk": "high"},
     {"questions": ["请确认"]},
     {"missing_evidence": ["验收依据"]},
@@ -158,7 +158,7 @@ def test_health_does_not_require_token_or_send_an_inference_request(tmp_path):
         assert "authorization" not in request.headers
         return httpx.Response(200, json={
             "ready": True, "runtime_configured": True,
-            "model": "gpt-6-sol", "reasoning_effort": "xhigh",
+            "model": "gemini-4-neon-high", "reasoning_effort": "high",
             "last_assessment_succeeded": False,
         })
 

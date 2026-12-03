@@ -164,8 +164,8 @@ class ApprovalAttentionSource:
             or assessment.result.get("decision") != "needs_human"
             or assessment.result.get("eligible") is not False
             or assessment.result.get("held")
-            or assessment.model != "gpt-6-sol"
-            or assessment.reasoning_effort != "xhigh"
+            or assessment.model != "gemini-4-neon-high"
+            or assessment.reasoning_effort != "high"
         ):
             return None, _result("blocked", "原始模型评估尚不完整或绑定已失效。", "approval_attention_assessment_invalid")
         if (latest.id if latest else None) != assessment.feedback_id:

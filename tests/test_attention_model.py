@@ -25,7 +25,7 @@ def result(**changes):
         "summary": "支付故障需要本人立即作出回滚决定。",
         "reasons": ["当前支付受影响且明确要求本人及时决定。"],
         "evidence": [{"source": "message", "quote": "线上支付全部失败，请你立即决定是否回滚。"}],
-        "model": "gpt-6-sol", "reasoning_effort": "xhigh",
+        "model": "gemini-4-neon-high", "reasoning_effort": "high",
         **changes,
     }
 
@@ -35,8 +35,8 @@ def config(tmp_path, **changes):
     token.write_text("a" * 64)
     return SimpleNamespace(**{
         "approval_model_enabled": False,
-        "approval_model": "gpt-6-sol",
-        "approval_model_reasoning_effort": "xhigh",
+        "approval_model": "gemini-4-neon-high",
+        "approval_model_reasoning_effort": "high",
         "approval_model_url": "http://127.0.0.1:8181",
         "approval_model_token_file": str(token),
         "approval_model_timeout_seconds": 30,
@@ -63,8 +63,8 @@ def test_local_client_uses_separate_route_and_no_prompt_or_approval_setting(tmp_
 @pytest.mark.parametrize("changes", [
     {"importance": "urgent"},
     {"requires_response": "true"},
-    {"model": "gpt-6.1-sol"},
-    {"reasoning_effort": "high"},
+    {"model": "gemini-4-neon-xhigh"},
+    {"reasoning_effort": "medium"},
     {"summary": " "},
     {"reasons": []},
     {"reasons": [""]},

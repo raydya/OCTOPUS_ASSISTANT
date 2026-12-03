@@ -13,8 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.errors import AppError
 
-MODEL = "gpt-6-sol"
-REASONING_EFFORT = "xhigh"
+MODEL = "gemini-4-neon-high"
+REASONING_EFFORT = "high"
 MAX_PAYLOAD_BYTES = 128 * 1024
 MAX_RESULT_BYTES = 64 * 1024
 USAGE_KEYS = {
@@ -55,8 +55,8 @@ class BusinessDecision(BaseModel):
 
 
 class ModelDecision(BusinessDecision):
-    model: Literal["gpt-6-sol"]
-    reasoning_effort: Literal["xhigh"]
+    model: Literal["gemini-4-neon-high"]
+    reasoning_effort: Literal["high"]
     usage: dict[str, int] | None = None
 
     @model_validator(mode="after")

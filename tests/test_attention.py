@@ -31,7 +31,7 @@ def decision(**changes):
         "importance": "high", "requires_response": True, "summary": IMPORTANT,
         "reasons": ["明确要求本人立即处理持续故障。"],
         "evidence": [{"source": "message", "quote": IMPORTANT}],
-        "model": "gpt-6-sol", "reasoning_effort": "xhigh", **changes,
+        "model": "gemini-4-neon-high", "reasoning_effort": "high", **changes,
     }
 
 

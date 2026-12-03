@@ -51,8 +51,8 @@ class MessageImportance(BaseModel):
 
 
 class MessageModelDecision(MessageImportance):
-    model: Literal["gpt-6-sol"]
-    reasoning_effort: Literal["xhigh"]
+    model: Literal["gemini-4-neon-high"]
+    reasoning_effort: Literal["high"]
     usage: dict[str, int] | None = None
 
     @model_validator(mode="after")

@@ -15,8 +15,8 @@ from sqlalchemy import select, text
 from app.errors import AppError
 from app.models import Account, ApprovalFeedback, ApprovalReview, ModelAssessment, utcnow
 
-MODEL = "gpt-6-sol"
-EFFORT = "xhigh"
+MODEL = "gemini-4-neon-high"
+EFFORT = "high"
 PROMPT_VERSION = "approval-v1"
 MAX_ATTEMPTS = 3
 

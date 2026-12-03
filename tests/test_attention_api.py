@@ -30,7 +30,7 @@ def record(message_id="om_attention", **changes):
         "model_result": {
             "importance": "high", "requires_response": True,
             "summary": "支付故障需要决定回滚。",
-            "model": "gpt-6-sol", "reasoning_effort": "xhigh",
+            "model": "gemini-4-neon-high", "reasoning_effort": "high",
         },
         "assessment_cache": {"private_runtime_material": "not-for-the-workbench"},
         "created_at": now,
@@ -86,7 +86,7 @@ def test_attention_list_is_paginated_and_omits_internal_runtime_material(make_ap
         assert [row["message_id"] for row in page["items"]] == ["om_newer"]
         item = page["items"][0]
         assert item["can_acknowledge"] is True
-        assert item["model_result"]["model"] == "gpt-6-sol"
+        assert item["model_result"]["model"] == "gemini-4-neon-high"
         assert item["text"].startswith("线上支付")
         assert "assessment_cache" not in item
         assert "private_runtime_material" not in str(page)
@@ -178,7 +178,7 @@ def test_approval_notification_exposes_source_and_uses_existing_protected_ack(ma
             model_result={
                 "decision": "needs_human", "source": "approval",
                 "questions": ["请提供验收结论。"],
-                "model": "gpt-6-sol", "reasoning_effort": "xhigh",
+                "model": "gemini-4-neon-high", "reasoning_effort": "high",
             },
         ))
     with TestClient(app, base_url="http://localhost:8000") as client:

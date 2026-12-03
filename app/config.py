@@ -30,8 +30,8 @@ class Settings(BaseSettings):
     approval_automation_enabled: bool = True
     approval_policy_path: str = "approval-policy.json"
     approval_model_enabled: bool = True
-    approval_model: Literal["gpt-6-sol"] = "gpt-6-sol"
-    approval_model_reasoning_effort: Literal["xhigh"] = "xhigh"
+    approval_model: Literal["gemini-4-neon-high"] = "gemini-4-neon-high"
+    approval_model_reasoning_effort: Literal["high"] = "high"
     approval_model_url: str = "http://host.docker.internal:8181"
     approval_model_token_file: str = ".data/model-token"
     approval_model_timeout_seconds: float = Field(default=300, ge=30, le=600)

@@ -78,7 +78,7 @@ def main():
     parser.add_argument("action", choices=["install", "status", "stop"])
     args = parser.parse_args()
     if sys.platform != "darwin":
-        raise SystemExit("其他系统请使用服务管理器运行 python -m app.codex_host。")
+        raise SystemExit("其他系统请使用服务管理器运行 python -m app.agy_host。")
     domain = f"gui/{os.getuid()}"
     service = f"{domain}/{LABEL}"
     target = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
@@ -100,17 +100,17 @@ def main():
             target.unlink()
         print("已停止模型服务并取消登录时启动；数据与凭证保持不变。")
         return
-    binary = shutil.which("codex")
+    binary = shutil.which("agy")
     python = ROOT / ".venv" / "bin" / "python"
     runtime = ROOT / ".data" / "model-runtime"
-    if not binary or not python.is_file() or not (runtime / "home" / "config.toml").is_file():
+    if not binary or not python.is_file() or not (runtime / "home" / "settings.json").is_file():
         raise SystemExit("请先运行 uv sync 和 .venv/bin/python scripts/setup_model.py。")
     definition = {
         "Label": LABEL,
-        "ProgramArguments": [str(python), "-m", "app.codex_host"],
+        "ProgramArguments": [str(python), "-m", "app.agy_host"],
         "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": {
-            "CODEX_DECISION_BINARY": binary,
+            "AGY_DECISION_BINARY": binary,
             "PATH": f"{Path(binary).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
         },
         "RunAtLoad": True,
@@ -121,7 +121,7 @@ def main():
         "StandardErrorPath": str(runtime / "service.stderr.log"),
     }
     install(definition, domain, service, target)
-    print("已启动模型服务，并设置当前用户登录时启动：gpt-6-sol / xhigh。")
+    print("已启动模型服务，并设置当前用户登录时启动：gemini-4-neon-high / high。")
 
 
 if __name__ == "__main__":

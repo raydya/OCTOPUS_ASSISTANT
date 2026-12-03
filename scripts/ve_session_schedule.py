@@ -1,4 +1,4 @@
-"""Manage periodic, short-lived ve session maintenance on this Mac."""
+"""Manage the ve session maintenance heartbeat on this Mac."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LABEL = "com.octopus.assistant.ve-session"
-INTERVAL_SECONDS = 1800
+INTERVAL_SECONDS = 50
 REQUIRED_COMMANDS = ("ve", "node")
 RETRY_ATTEMPTS = 40
 RETRY_INTERVAL_SECONDS = 0.25
@@ -53,7 +53,7 @@ def owned_configuration(target):
     expected_arguments = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/maintain_ve_session.py")]
     if (not isinstance(definition, dict) or definition.get("Label") != LABEL
             or definition.get("WorkingDirectory") != str(ROOT)
-            or definition.get("ProgramArguments") != expected_arguments):
+            or definition.get("ProgramArguments") not in (expected_arguments, [*expected_arguments, "--heartbeat"])):
         raise SystemExit("已有同名任务属于其他项目或程序，未修改。")
     return definition
 
@@ -126,14 +126,16 @@ def status(service, target):
     except SystemExit:
         definition, owned = None, False
     expected_schedule = (
-        definition is not None and definition.get("StartInterval") == INTERVAL_SECONDS
+        definition is not None and definition["ProgramArguments"][-1] == "--heartbeat"
+        and definition.get("StartInterval") == INTERVAL_SECONDS
         and definition.get("RunAtLoad") is True and not definition.get("KeepAlive")
         and "StartCalendarInterval" not in definition
     )
     return {
         "label": LABEL, "registered": state["registered"], "owned_configuration": owned,
         "interval_seconds": INTERVAL_SECONDS if expected_schedule else None,
-        "run_at_load": bool(expected_schedule),
+        "heartbeat": expected_schedule,
+        "run_at_load": definition is not None and definition.get("RunAtLoad") is True,
         "last_run_path": str(ROOT / ".data/ve-session/last-run.json"),
         **{key: state[key] for key in ("state", "pid", "runs", "last_exit_code") if key in state},
     }
@@ -163,7 +165,7 @@ def make_definition():
     runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
     return {
         "Label": LABEL,
-        "ProgramArguments": [str(python), str(script)],
+        "ProgramArguments": [str(python), str(script), "--heartbeat"],
         "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": {"PYTHONUNBUFFERED": "1", "PATH": path},
         "StartInterval": INTERVAL_SECONDS,

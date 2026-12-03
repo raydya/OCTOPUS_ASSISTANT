@@ -21,8 +21,8 @@ def task(tmp_path, monkeypatch):
     target = tmp_path / "LaunchAgents" / f"{schedule.LABEL}.plist"
     definition = {
         "Label": schedule.LABEL, "WorkingDirectory": str(root),
-        "ProgramArguments": [str(root / ".venv/bin/python"), str(root / "scripts/maintain_ve_session.py")],
-        "StartInterval": 1800, "RunAtLoad": True,
+        "ProgramArguments": [str(root / ".venv/bin/python"), str(root / "scripts/maintain_ve_session.py"), "--heartbeat"],
+        "StartInterval": 50, "RunAtLoad": True,
     }
     return target, definition
 
@@ -63,7 +63,7 @@ def test_install_is_interval_based_and_never_requires_shanghai_timezone(task, mo
     ])
     schedule.install(definition, DOMAIN, SERVICE, target)
     assert not pending
-    assert plistlib.loads(target.read_bytes())["StartInterval"] == 1800
+    assert plistlib.loads(target.read_bytes())["StartInterval"] == 50
 
 
 @pytest.mark.parametrize("foreign", ["directory", "program", "python", "arguments", "label"])
@@ -167,9 +167,11 @@ def test_failed_atomic_replacement_preserves_previous_configuration(task, monkey
     assert list(target.parent.iterdir()) == [target]
 
 
-def test_changed_interval_waits_for_old_owned_task_before_replacement(task, monkeypatch):
+@pytest.mark.parametrize("old_interval", [50, 600])
+def test_old_one_shot_configuration_migrates_to_heartbeat(task, monkeypatch, old_interval):
     target, definition = task
-    existing(target, {**definition, "StartInterval": 3600})
+    existing(target, {**definition, "ProgramArguments": definition["ProgramArguments"][:-1],
+                      "StartInterval": old_interval})
     pending = mock_launch(monkeypatch, target, [
         (["print", SERVICE], 0), (["bootout", SERVICE], 0),
         (["print", SERVICE], 0), (["print", SERVICE], 1),
@@ -216,12 +218,22 @@ def test_status_reports_interval_without_environment_or_guessing_next_start(task
     result = schedule.status(SERVICE, target)
     assert result["registered"] is True
     assert result["owned_configuration"] is True
-    assert result["interval_seconds"] == 1800
+    assert result["heartbeat"] is True
+    assert result["interval_seconds"] == 50
     assert result["run_at_load"] is True
     assert result["last_exit_code"] == 0
     assert result["last_run_path"].endswith("/.data/ve-session/last-run.json")
     assert "next_scheduled_at" not in result
     assert "FAKE_SECRET_VALUE" not in json.dumps(result) and "TOKEN" not in json.dumps(result)
+
+
+def test_status_distinguishes_owned_one_shot_from_active_heartbeat(task, monkeypatch):
+    target, definition = task
+    existing(target, {**definition, "ProgramArguments": definition["ProgramArguments"][:-1]})
+    mock_launch(monkeypatch, target, [(["print", SERVICE], 0)])
+    result = schedule.status(SERVICE, target)
+    assert result["owned_configuration"] and result["registered"] and result["run_at_load"]
+    assert result["heartbeat"] is False and result["interval_seconds"] is None
 
 
 def test_status_does_not_claim_foreign_task_has_the_expected_schedule(task, monkeypatch):
@@ -234,7 +246,7 @@ def test_status_does_not_claim_foreign_task_has_the_expected_schedule(task, monk
     assert result["interval_seconds"] is None and result["run_at_load"] is False
 
 
-def test_definition_runs_short_lived_entrypoint_every_30_minutes_with_only_ve_node_path(task, monkeypatch):
+def test_definition_runs_heartbeat_with_interval_restart_and_only_ve_node_path(task, monkeypatch):
     python = schedule.ROOT / ".venv/bin/python"
     script = schedule.ROOT / "scripts/maintain_ve_session.py"
     for path in (python, script):
@@ -253,8 +265,8 @@ def test_definition_runs_short_lived_entrypoint_every_30_minutes_with_only_ve_no
     monkeypatch.setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "also-do-not-copy")
     definition = schedule.make_definition()
     assert checked == ["ve", "node"]
-    assert definition["ProgramArguments"] == [str(python), str(script)]
-    assert definition["StartInterval"] == 1800 and definition["RunAtLoad"] is True
+    assert definition["ProgramArguments"] == [str(python), str(script), "--heartbeat"]
+    assert definition["StartInterval"] == 50 and definition["RunAtLoad"] is True
     assert "KeepAlive" not in definition and "StartCalendarInterval" not in definition
     assert set(definition["EnvironmentVariables"]) == {"PYTHONUNBUFFERED", "PATH"}
     assert "/installed/ve/bin" in definition["EnvironmentVariables"]["PATH"]

@@ -1,6 +1,6 @@
 # Octopus Assistant
 
-Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书提醒助手。默认只处理个人 @、当前审批和 DBA DMS 待办，私信汇报处理进度，对超时未响应的事项电话提醒；持续模型审批判断保留。普通会话与历史消息同步已停用。模型固定为 **`gpt-6-sol`，思考强度 `xhigh`**。自动回复他人尚未实现。
+Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书提醒助手。默认只处理个人 @、当前审批和 DBA DMS 待办，私信汇报处理进度，对超时未响应的事项电话提醒；持续模型审批判断保留。普通会话与历史消息同步已停用。模型固定为 **`gemini-4-neon-high`，思考强度 `high`**。自动回复他人尚未实现。
 
 使用 **WebSocket 长连接接收事件 + OAuth 设备授权**，无需配置 HTTP 回调地址、公网域名、内网穿透或飞书授权重定向 URL。
 
@@ -19,7 +19,7 @@ uv sync --frozen
 # With an existing Alibaba Cloud CLI login, enable the independent DMS reader:
 .venv/bin/python scripts/dms_service.py install
 # Other systems: keep this running with your service manager:
-# .venv/bin/python -m app.codex_host
+# .venv/bin/python -m app.agy_host
 # Configure DATABASE_URL and MIGRATION_DATABASE_URL, then start local-infra first.
 docker compose --profile maintenance run --rm --build migrate
 docker compose up -d --build app worker
@@ -38,7 +38,7 @@ docker compose up -d --build app worker
 | `app` | 工作台、设备授权、读取接口和人工反馈；使用受限运行账号 |
 | `worker` | 连接飞书 WSS、读取提醒来源、调用模型判断待办并执行已满足条件的审批，对超时未响应的待处理事项发起电话提醒；使用同一运行账号 |
 | `migrate` | maintenance profile 下的一次性 Alembic 迁移；仅使用本应用 owner 账号 |
-| 宿主机 `app.codex_host` | 在本机独立运行 Codex 模型服务，复用 ChatGPT 登录，每次请求创建隔离的临时线程 |
+| 宿主机 `app.agy_host` | 在本机独立运行 `agy` 模型服务，复用本机 Antigravity 登录，每次请求创建隔离的临时会话目录 |
 | 宿主机 `app.dms_host` | 使用本机阿里云 CLI 登录，只读获取 DMS 工单详情，供 worker 生成概要与风险结论 |
 
 共享 PostgreSQL 使用外部内部网络 `local-infra-assistant-db`，服务地址为 `shared-postgres:5432`。本应用独占数据库 `octopus_assistant`，不与 Codex bot 共用数据库或账号。`local-infra` 必须先创建该网络、数据库和权限。
@@ -98,13 +98,13 @@ docker compose stop
 
 `APPROVAL_AUTOMATION_ENABLED=true` 时，worker 独立检查待审批。相同任务两次检查至少间隔 60 秒，不受历史消息队列阻塞。工作台的审批列表、详情和连接页会展示判断原因、规则版本、提交与确认结果。
 
-后台固定调用 `gpt-6-sol / xhigh`，不自动切换模型或降低思考强度。审批完整内容、任务身份、本人补充信息版本和提示词版本共同决定缓存；相同内容复用已保存结果，内容变化才重新判断。模型只返回结构化判断、理由、问题和引用依据，不持有飞书凭证或审批工具。
+后台固定调用 `gemini-4-neon-high / high`，不自动切换模型或降低思考强度。审批完整内容、任务身份、本人补充信息版本和提示词版本共同决定缓存；相同内容复用已保存结果，内容变化才重新判断。模型只返回结构化判断、理由、问题和引用依据，不持有飞书凭证或审批工具。
 
 模型可以建议低风险且依据完整的申请通过。涉及资金、合同、人事、生产变更、破坏性操作、敏感权限或未读取附件时，程序要求本人介入。模型出错、证据无法核对或读取状态失败时保留待办；单个输入最多自动尝试三次并退避。工作台“审批”详情中会展示问题和依据，可以“提交补充信息”让模型继续判断、“确认通过”授权当前单据，或“暂不处理”。本人同意仅绑定当前任务及完整内容快照，不扩展到其他单据；暂缓后等待新的本人指示。
 
-在宿主机安装并登录 Codex CLI **0.163.0**，运行 `.venv/bin/python scripts/setup_model.py`，再保持 `.venv/bin/python -m app.codex_host` 运行。服务会校验此版本的隔离协议，升级 CLI 后需要重新验证。模型服务默认监听本机 `8181`，Docker worker 使用 `host.docker.internal:8181` 访问。`APPROVAL_MODEL_ENABLED=false` 可以停用模型判断。设置脚本只在 `.data/` 创建私有运行目录和服务令牌，并链接本机已有的 Codex 登录凭证；不修改全局 Codex 配置。模型线程无环境访问，不加载用户技能、MCP 或项目指令；模型请求工具执行时直接失败。服务令牌只读挂载到 worker，登录凭证不进入容器或镜像。
+在宿主机安装并登录 Antigravity CLI（`agy`）**1.5.22**，运行 `.venv/bin/python scripts/setup_model.py`，再保持 `.venv/bin/python -m app.agy_host` 运行。服务会校验此版本的隔离协议，升级 CLI 后需要重新验证。模型服务默认监听本机 `8181`，Docker worker 使用 `host.docker.internal:8181` 访问。`APPROVAL_MODEL_ENABLED=false` 可以停用模型判断。设置脚本只在 `.data/` 创建私有运行目录、隔离配置和服务令牌，并在 macOS 上链接系统钥匙串目录以复用已有 `agy` 登录；不修改全局 `agy` 配置。每次模型请求都在临时隔离的 `HOME` 与空工作目录中以 `--output-format stream-json` / `strict` 权限策略运行，拒绝所有工具、文件、网络与 MCP 权限，不加载用户技能、MCP 或项目指令；模型尝试调用工具时直接失败并清理临时目录。服务令牌只读挂载到 worker，登录凭证不进入容器或镜像。
 
-macOS 可用 `scripts/model_service.py install` 注册独立的当前用户 LaunchAgent，服务退出后自动恢复，用户登录时启动；`status` 查看进程，`stop` 停止并取消自动启动。Docker Desktop 和本机需要保持运行。模型服务、ChatGPT 登录或指定型号不可用时，不切换其他型号，工作台保留待处理状态。
+macOS 可用 `scripts/model_service.py install` 注册独立的当前用户 LaunchAgent，服务退出后自动恢复，用户登录时启动；`status` 查看进程，`stop` 停止并取消自动启动。Docker Desktop 和本机需要保持运行。模型服务、`agy` 登录或指定型号不可用时，不切换其他型号，工作台保留待处理状态。
 
 `approval-policy.json` 仍可保存经过业务核验的精确通过条件，优先于模型。它只读挂载到容器，已排除 Git 和镜像构建上下文。首次运行 `scripts/setup_env.py` 会创建空政策，不覆盖既有文件。已核验规则和模型评估、人工反馈、实际执行结果分别保存在审计记录中。
 
@@ -151,7 +151,7 @@ macOS 可用 `scripts/model_service.py install` 注册独立的当前用户 Laun
 
 **迟到的 @ 消息**：首次发现时，原消息已超过 `ATTENTION_TIMEOUT_SECONDS`（默认 15 分钟），只建立静默记录，不补发“刚收到”或“服务恢复时超时”的私信。已排队的收悉通知发送前重新检查原消息时间，其他普通消息状态通知排队超过同一期限也会失效，权限恢复或重启不会重新激活它们。已实际提交的提醒、电话结果仍会回执；审批和 DMS 待办继续按各自处理状态提醒。
 
-`ATTENTION_ENABLED=true` 后，后台统一检查需要本人介入的审批、配置的 DBA DMS 审批卡片和重要 @ 消息，默认全天运行，`ATTENTION_TIMEOUT_SECONDS=900`（15 分钟）。沿用 `gpt-6-sol / xhigh`、现有飞书长连接和定时读取，不增加 HTTP 回调。响应以具体事项的反馈或处理状态为准，不读取工作台活跃度，也不声称能够监控你是否打开了飞书客户端。
+`ATTENTION_ENABLED=true` 后，后台统一检查需要本人介入的审批、配置的 DBA DMS 审批卡片和重要 @ 消息，默认全天运行，`ATTENTION_TIMEOUT_SECONDS=900`（15 分钟）。沿用 `gemini-4-neon-high / high`、现有飞书长连接和定时读取，不增加 HTTP 回调。响应以具体事项的反馈或处理状态为准，不读取工作台活跃度，也不声称能够监控你是否打开了飞书客户端。
 
 **审批介入**：审批模型返回 `needs_human` 后，从首次提出人工介入开始等待。15 分钟后仍无本人反馈、任务仍待本人处理时，才进入电话提醒核验。这类提醒不依赖消息已读状态；仅打开工作台或审批详情不会取消提醒。在审批详情“提交补充信息”“确认通过”“暂不处理”、在飞书处理审批，或在提醒记录中点击“停止本次提醒”，都会取消本轮。“停止本次提醒”不会通过或拒绝审批，审批仍需本人处理。
 
@@ -165,7 +165,7 @@ macOS 可用 `scripts/model_service.py install` 注册独立的当前用户 Laun
 
 风险采用可解释的保守规则：生产影响、DDL/删除、权限授权、数据导出或超出影响行数阈值为高危。低危仅适用于证据完整的普通变更：全部目标明确为开发/测试环境，单条带明确等值条件的有限 UPDATE，最多影响 100 行，存在匹配的回滚语句，并通过完整预检。复杂 SQL 不自动降级。卡片链接需包含与标题一致的 `orderId`、`ticketId`，或官方 `/console/mobile/index/` 路径中的 `pid`，且 API 回读同一工单；支持“数据变更”和“Data Correct”卡片标题。只有 `taskId` 的旧模板会读取候选工单，但保留“身份映射未核实”的缺证结论。新卡片版本立即作废旧结论，结果写入前再次核对账号和卡片；待办详情每五分钟刷新，超过五分钟的旧结论不再展示，失败按退避重试。风险不会改变电话期限或触发 DMS 同意/拒绝。
 
-本机详情服务与 Codex 推理服务独立，使用已有 `aliyun` 插件版 CLI（`aliyun dms-enterprise get-order-base-info --help` 可验证）及其 OAuth 登录；阿里云凭证不进入 Docker 或模型进程。服务只监听 `127.0.0.1:8182`，只接受令牌鉴权的工单编号，内部调用固定 Get/List 白名单，不接受任意 URL、CLI 命令或 SQL 执行请求。部署前执行：
+本机详情服务与 `agy` 推理服务独立，使用已有 `aliyun` 插件版 CLI（`aliyun dms-enterprise get-order-base-info --help` 可验证）及其 OAuth 登录；阿里云凭证不进入 Docker 或模型进程。服务只监听 `127.0.0.1:8182`，只接受令牌鉴权的工单编号，内部调用固定 Get/List 白名单，不接受任意 URL、CLI 命令或 SQL 执行请求。部署前执行：
 
 ```bash
 .venv/bin/python scripts/dms_service.py prepare
@@ -241,7 +241,7 @@ SDK 处理 WSS 协议、分片与心跳；进程监督重连并限制获取连�
 
 ## ve / TLS 登录态维护
 
-独立的 macOS LaunchAgent 每 **30 分钟**执行一次轻量检查，用户登录或安装任务时也执行。先调用 `ve sts GetCallerIdentity --output off`，再调用 `ve volclog --region cn-shanghai doctor --online`，让官方 CLI 在需要时自动续期，并分别验证 ve 和 TLS 是否可用。任务不调用模型、不扫描错误日志，执行完退出；没有常驻轮询或失败后密集重试。
+macOS LaunchAgent 在登录或安装时启动常驻维护进程。进程立即检查一次，随后按单调时钟每 **50 秒**启动一轮。每轮用去的时间计入这 50 秒；超时错过的轮次会跳过。进程退出后由 launchd 重新拉起。进程首次启动或发现 `ve` 可执行文件变化时校验 CLI 版本，通过后复用结果。版本检查超时记为 `cli_version_timeout`，下轮重试。每轮先调用 `ve volclog --region cn-shanghai doctor --online` 检查并按需续期 TLS，再调用 `ve sts GetCallerIdentity --output off` 独立检查 ve。版本检查、TLS 检查、STS 检查和本机通知的超时上限分别为 10、20、10 和 5 秒。每轮结束都会保存检查结果，等待下一轮时进程休眠。
 
 ```bash
 .venv/bin/python scripts/maintain_ve_session.py
@@ -252,7 +252,7 @@ SDK 处理 WSS 协议、分片与心跳；进程监督重连并限制获取连�
 
 `ve` 与 `volclog` 的 Console Login 缓存相互独立：ve 续期失败时，TLS 仍可能正常查询。检查结果保存在 `.data/ve-session/last-run.json`，包含分别的状态、最近成功时间和 TLS 临时凭证到期时间；`healthy` 表示当次验证通过，`reauth_required` 表示需要恢复对应登录。仅保存经过筛选的状态，不读取或复制认证文件、AK/SK、token；定时任务沿用各 CLI 默认 profile。
 
-这不能保证授权永不失效。[TLS 官方认证说明](https://github.com/volcengine-tls/ve-tls-cli/blob/b451c506f24573dc0e71220e7ad15339ed7f04e4/docs/2-Authentication_zh.md)规定有效期以服务端返回为准，临近到期时才自动刷新；授权过期、撤销或刷新令牌被拒绝后，仍需本人通过对应 CLI 的登录流程重新授权。后台不会自动发起交互登录、切换账号或修改认证缓存。电脑关机、休眠、退出当前用户或断网期间不能保证检查按时运行；恢复联网运行后下一次检查重试。维护检查本身不发私信。
+这不能保证授权永不失效。[TLS 官方认证说明](https://github.com/volcengine-tls/ve-tls-cli/blob/b451c506f24573dc0e71220e7ad15339ed7f04e4/docs/2-Authentication_zh.md)规定有效期以服务端返回为准，临近到期时才自动刷新；授权过期、撤销或刷新令牌被拒绝后，仍需本人通过对应 CLI 的登录流程重新授权。后台不会自动发起交互登录、切换账号或修改认证缓存。电脑关机、休眠、退出当前用户或断网期间不能保证检查按时运行；恢复联网运行后下一次检查重试。TLS 检查确认需要重新授权时，任务向 macOS 通知中心提交提醒，提示回到 agy CLI 会话发起 TLS 授权。同一次失效只提醒一次，通知提交失败会在下次确认失效时重试。TLS 在线验证成功后，下一次失效会重新提醒。
 
 ## 接口
 

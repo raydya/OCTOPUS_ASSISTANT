@@ -123,8 +123,8 @@ def test_unchanged_business_calls_model_once_changed_form_calls_again(setup_mode
     second = service.evaluate(sample_task(), changed, "ou_owner")
     assert second["snapshot_hash"] != first["snapshot_hash"]
     assert len(provider.calls) == 2
-    assert second["model"] == "gpt-6-sol"
-    assert second["reasoning_effort"] == "xhigh"
+    assert second["model"] == "gemini-4-neon-high"
+    assert second["reasoning_effort"] == "high"
     assert provider.calls[0]["untrusted_approval"]["detail"]["form"][0]["value"] == "不构成授权"
     with sessions() as db:
         assert db.scalar(select(func.count()).select_from(ModelAssessment)) == 2
@@ -155,7 +155,7 @@ def test_model_low_risk_submits_once_and_records_actual_model(setup_model):
     reviewer, _, sessions, feishu, provider = setup_model
     result = reviewer.tick()
     assert result["execution_status"] == "approved"
-    assert result["model_review"]["model"] == "gpt-6-sol"
+    assert result["model_review"]["model"] == "gemini-4-neon-high"
     assert result["model_review"]["usage"]["input_tokens"] == 123
     assert result["snapshot_hash"] == business_snapshot(
         sample_task(), sample_detail(), "ou_owner",

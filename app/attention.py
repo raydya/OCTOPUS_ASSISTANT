@@ -28,8 +28,8 @@ from app.models import (
 )
 
 LOCK_ID = 81024005
-MODEL = "gpt-6-sol"
-EFFORT = "xhigh"
+MODEL = "gemini-4-neon-high"
+EFFORT = "high"
 PROMPT_VERSION = "attention-v1"
 MAX_ATTEMPTS = 3
 TAIL_PAGE_LIMIT = 10
