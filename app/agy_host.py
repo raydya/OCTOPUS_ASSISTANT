@@ -11,6 +11,7 @@ import contextlib
 import hmac
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -46,8 +47,18 @@ from app.attention_model import (
 )
 from app.errors import AppError
 
-AGY_VERSION = "1.5.22"
+MIN_AGY_VERSION = (1, 5, 22)
+MIN_AGY_VERSION_TEXT = ".".join(str(part) for part in MIN_AGY_VERSION)
+SUPPORTED_AGY_MAJOR = 1
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def is_supported_agy_version(text: str) -> bool:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text.strip())
+    if not match:
+        return False
+    parsed = tuple(int(part) for part in match.groups())
+    return parsed[0] == SUPPORTED_AGY_MAJOR and parsed >= MIN_AGY_VERSION
 DENIED_PERMISSIONS = [
     "command(*)",
     "read_file(*)",
@@ -273,7 +284,7 @@ class AgyDecisionRunner:
                         stdout, _ = await process.communicate()
                         if (
                             process.returncode != 0
-                            or stdout.decode().strip() != AGY_VERSION
+                            or not is_supported_agy_version(stdout.decode())
                         ):
                             return False
                 finally:

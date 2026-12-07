@@ -12,7 +12,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.agy_host import AGY_VERSION, render_config  # noqa: E402
+from app.agy_host import (  # noqa: E402
+    MIN_AGY_VERSION_TEXT,
+    is_supported_agy_version,
+    render_config,
+)
 from app.approval_model import MODEL, REASONING_EFFORT, read_token  # noqa: E402
 
 
@@ -25,7 +29,7 @@ def setup(root: Path = PROJECT_ROOT, *, auth_source: Path | None = None, binary:
     version = subprocess.run(
         [binary, "--version"], capture_output=True, text=True, check=True, timeout=10
     )
-    if version.stdout.strip() != AGY_VERSION:
+    if not is_supported_agy_version(version.stdout):
         raise ValueError("Unverified agy version")
     if auth_source is not None:
         if not auth_source.is_dir() or auth_source.is_symlink():
@@ -86,7 +90,7 @@ if __name__ == "__main__":
         setup()
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SystemExit(
-            f"模型配置失败：请确认 agy {AGY_VERSION} 已登录，且 .data/model-runtime 为本项目的独立目录。"
+            f"模型配置失败：请确认 agy >= {MIN_AGY_VERSION_TEXT} (1.x) 已登录，且 .data/model-runtime 为本项目的独立目录。"
         ) from None
     print(f"已配置本项目的隔离模型服务：{MODEL} / {REASONING_EFFORT}；现有 Antigravity 登录仅供独立模型进程使用。")
     print("启动：.venv/bin/python -m app.agy_host")

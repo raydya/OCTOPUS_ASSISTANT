@@ -102,7 +102,7 @@ docker compose stop
 
 模型可以建议低风险且依据完整的申请通过。涉及资金、合同、人事、生产变更、破坏性操作、敏感权限或未读取附件时，程序要求本人介入。模型出错、证据无法核对或读取状态失败时保留待办；单个输入最多自动尝试三次并退避。工作台“审批”详情中会展示问题和依据，可以“提交补充信息”让模型继续判断、“确认通过”授权当前单据，或“暂不处理”。本人同意仅绑定当前任务及完整内容快照，不扩展到其他单据；暂缓后等待新的本人指示。
 
-在宿主机安装并登录 Antigravity CLI（`agy`）**1.5.22**，运行 `.venv/bin/python scripts/setup_model.py`，再保持 `.venv/bin/python -m app.agy_host` 运行。服务会校验此版本的隔离协议，升级 CLI 后需要重新验证。模型服务默认监听本机 `8181`，Docker worker 使用 `host.docker.internal:8181` 访问。`APPROVAL_MODEL_ENABLED=false` 可以停用模型判断。设置脚本只在 `.data/` 创建私有运行目录、隔离配置和服务令牌，并在 macOS 上链接系统钥匙串目录以复用已有 `agy` 登录；不修改全局 `agy` 配置。每次模型请求都在临时隔离的 `HOME` 与空工作目录中以 `--output-format stream-json` / `strict` 权限策略运行，拒绝所有工具、文件、网络与 MCP 权限，不加载用户技能、MCP 或项目指令；模型尝试调用工具时直接失败并清理临时目录。服务令牌只读挂载到 worker，登录凭证不进入容器或镜像。
+在宿主机安装并登录 Antigravity CLI（`agy`）**1.5.22+**（`1.x`），运行 `.venv/bin/python scripts/setup_model.py`，再保持 `.venv/bin/python -m app.agy_host` 运行。服务会校验 CLI 主版本与最低版本，并在每次请求时实时校验隔离协议；大版本升级后需要重新验证。模型服务默认监听本机 `8181`，Docker worker 使用 `host.docker.internal:8181` 访问。`APPROVAL_MODEL_ENABLED=false` 可以停用模型判断。设置脚本只在 `.data/` 创建私有运行目录、隔离配置和服务令牌，并在 macOS 上链接系统钥匙串目录以复用已有 `agy` 登录；不修改全局 `agy` 配置。每次模型请求都在临时隔离的 `HOME` 与空工作目录中以 `--output-format stream-json` / `strict` 权限策略运行，拒绝所有工具、文件、网络与 MCP 权限，不加载用户技能、MCP 或项目指令；模型尝试调用工具时直接失败并清理临时目录。服务令牌只读挂载到 worker，登录凭证不进入容器或镜像。
 
 macOS 可用 `scripts/model_service.py install` 注册独立的当前用户 LaunchAgent，服务退出后自动恢复，用户登录时启动；`status` 查看进程，`stop` 停止并取消自动启动。Docker Desktop 和本机需要保持运行。模型服务、`agy` 登录或指定型号不可用时，不切换其他型号，工作台保留待处理状态。
 

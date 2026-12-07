@@ -12,10 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.agy_host import (
-    AGY_VERSION,
+    MIN_AGY_VERSION_TEXT,
     AgyDecisionRunner,
     HostConfig,
     create_host_app,
+    is_supported_agy_version,
     render_config,
 )
 from app.errors import AppError
@@ -61,7 +62,7 @@ def host_config(tmp_path, scenario="success", *, message=False):
         "#!" + sys.executable + "\n" + FAKE_AGY
         .replace("SCENARIO_VALUE", repr(scenario))
         .replace("DECISION_VALUE", repr(MESSAGE_DECISION if message else DECISION))
-        .replace("AGY_VERSION_VALUE", repr(AGY_VERSION))
+        .replace("AGY_VERSION_VALUE", repr(MIN_AGY_VERSION_TEXT))
     )
     binary.chmod(0o700)
     return HostConfig(
@@ -318,7 +319,7 @@ def test_setup_reuses_keychains_cleans_legacy_codex_and_preserves_token(tmp_path
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: SimpleNamespace(
-        stdout=f"{AGY_VERSION}\n"
+        stdout="1.5.25\n"
     ))
     root = tmp_path / "project"
     legacy_home = root / ".data/model-runtime/home"
@@ -352,6 +353,20 @@ def test_local_health_checks_binary_version_without_starting_a_model_turn(tmp_pa
     assert asyncio.run(AgyDecisionRunner(config).local_ready()) is True
     os.unlink(config.binary)
     assert asyncio.run(AgyDecisionRunner(config).local_ready()) is False
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("1.5.22", True),
+    ("1.5.25\n", True),
+    ("1.6.0", True),
+    ("1.5.21", False),
+    ("0.9.0", False),
+    ("2.0.0", False),
+    ("agy 1.5.25", False),
+    ("", False),
+])
+def test_supported_agy_version_allows_1x_updates_from_baseline(text, expected):
+    assert is_supported_agy_version(text) is expected
 
 
 def test_message_protocol_uses_fixed_isolated_prompt_schema_and_attested_model(tmp_path):
