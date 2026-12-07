@@ -239,21 +239,6 @@ SDK 处理 WSS 协议、分片与心跳；进程监督重连并限制获取连�
 
 运行结果和日志保存在 `.data/platform-services/`，不会提交本地认证或运行快照。文档由脚本生成，团队归属应在 Crane 修改。
 
-## ve / TLS 登录态维护
-
-macOS LaunchAgent 在登录或安装时启动常驻维护进程。进程立即检查一次，随后按单调时钟每 **50 秒**启动一轮。每轮用去的时间计入这 50 秒；超时错过的轮次会跳过。进程退出后由 launchd 重新拉起。进程首次启动或发现 `ve` 可执行文件变化时校验 CLI 版本，通过后复用结果。版本检查超时记为 `cli_version_timeout`，下轮重试。每轮先调用 `ve volclog --region cn-shanghai doctor --online` 检查并按需续期 TLS，再调用 `ve sts GetCallerIdentity --output off` 独立检查 ve。版本检查、TLS 检查、STS 检查和本机通知的超时上限分别为 10、20、10 和 5 秒。每轮结束都会保存检查结果，等待下一轮时进程休眠。
-
-```bash
-.venv/bin/python scripts/maintain_ve_session.py
-.venv/bin/python scripts/ve_session_schedule.py install
-.venv/bin/python scripts/ve_session_schedule.py status
-.venv/bin/python scripts/ve_session_schedule.py stop
-```
-
-`ve` 与 `volclog` 的 Console Login 缓存相互独立：ve 续期失败时，TLS 仍可能正常查询。检查结果保存在 `.data/ve-session/last-run.json`，包含分别的状态、最近成功时间和 TLS 临时凭证到期时间；`healthy` 表示当次验证通过，`reauth_required` 表示需要恢复对应登录。仅保存经过筛选的状态，不读取或复制认证文件、AK/SK、token；定时任务沿用各 CLI 默认 profile。
-
-这不能保证授权永不失效。[TLS 官方认证说明](https://github.com/volcengine-tls/ve-tls-cli/blob/b451c506f24573dc0e71220e7ad15339ed7f04e4/docs/2-Authentication_zh.md)规定有效期以服务端返回为准，临近到期时才自动刷新；授权过期、撤销或刷新令牌被拒绝后，仍需本人通过对应 CLI 的登录流程重新授权。后台不会自动发起交互登录、切换账号或修改认证缓存。电脑关机、休眠、退出当前用户或断网期间不能保证检查按时运行；恢复联网运行后下一次检查重试。TLS 检查确认需要重新授权时，任务向 macOS 通知中心提交提醒，提示回到 agy CLI 会话发起 TLS 授权。同一次失效只提醒一次，通知提交失败会在下次确认失效时重试。TLS 在线验证成功后，下一次失效会重新提醒。
-
 ## 接口
 
 除了首页、静态文件、登录和 `/healthz`，均需登录。登录后的所有 POST 请求需要 `X-CSRF-Token`，由 `/api/status` 返回。没有授权回调路由或事件接收 HTTP 路由。
