@@ -192,4 +192,6 @@ def test_make_definition_preserves_symlinks_and_daemon_settings(daemon_task):
     assert str(agy_bin.absolute()) in definition["ProgramArguments"]
     assert str(aliyun_bin.absolute()) in definition["ProgramArguments"]
     assert str(glab_bin.absolute()) in definition["ProgramArguments"]
+    assert "--wiki-parent" in definition["ProgramArguments"]
+    assert schedule.DEFAULT_WIKI_PARENT in definition["ProgramArguments"]
     assert definition["StandardOutPath"].endswith("/.data/sre-alert-monitor/daemon.stdout.log")

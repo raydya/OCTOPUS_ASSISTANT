@@ -259,8 +259,8 @@ class FakeDiagnoser:
         self.result = result
         self.calls = []
 
-    def analyze(self, alert, matched_apps, local_repos, *, preflight_statuses=None):
-        self.calls.append((alert.alert_code, [m["name"] for m in matched_apps], local_repos, preflight_statuses))
+    def analyze(self, alert, matched_apps, local_repos, *, preflight_statuses=None, fast_context_markdown=None):
+        self.calls.append((alert.alert_code, [m["name"] for m in matched_apps], local_repos, preflight_statuses, fast_context_markdown))
         return self.result
 
 
@@ -531,7 +531,9 @@ def test_monitor_steady_state_filters_analyzes_archives_dedups_and_retries_send(
     assert len(diagnoser.calls) == 1
     assert len(notifier.calls) == 2
     assert notifier.calls[0]["idempotency_key"] == notifier.calls[1]["idempotency_key"]
-    assert "### 4. 现阶段最快止血方案" in notifier.calls[1]["markdown"]
+    assert "**现象**" in notifier.calls[1]["markdown"]
+    assert "**根因**" in notifier.calls[1]["markdown"]
+    assert "**现阶段最快止血方案**" in notifier.calls[1]["markdown"]  # no wiki_publisher in this test -> fallback includes mitigation
     assert "conv-123" in notifier.calls[1]["markdown"]
 
     res = summary["results"][0]
@@ -814,7 +816,7 @@ def test_extract_runtime_tool_issues_and_top_banner_rendering(tmp_path):
     dm = notifier.calls[0]["markdown"]
     assert "3 项工具不可用" in dm
     assert "【工具不可用提醒】" in dm
-    assert dm.index("【工具不可用提醒】") < dm.index("### 1. 现象与影响评估")
+    assert dm.index("【工具不可用提醒】") < dm.index("**现象**")
     assert "[核心] TLS 日志 (ve volclog)" in dm
     assert "[按需] 阿里云 DMS (aliyun)" in dm
     assert "[按需] Apollo 配置中心" in dm
@@ -836,4 +838,521 @@ def test_merge_tool_issues_deduplicates_preflight_and_runtime_aliases():
     assert merged[0].tier == "core"
     assert "表空间明细" in (merged[0].reason or "")
     assert merged[0].source == "preflight+runtime"
+
+
+def test_wiki_helpers_normalize_title_and_sanitize_markdown():
+    assert sm.normalize_wiki_node_token("https://atrenew.feishu.cn/wiki/FFOTwSKGOi1X6ckl4qmctojrnFe?from=1") == "FFOTwSKGOi1X6ckl4qmctojrnFe"
+    assert sm.normalize_wiki_node_token("FFOTwSKGOi1X6ckl4qmctojrnFe") == "FFOTwSKGOi1X6ckl4qmctojrnFe"
+    with pytest.raises(ValueError):
+        sm.normalize_wiki_node_token("bad")
+
+    mysql = sm.parse_alert_card(_make_bot_msg(message_id="om_1", position=1, content=MYSQL_ALERT_CARD))
+    assert mysql is not None
+    assert sm.build_wiki_doc_title(mysql, [{"name": "logistics-service"}]) == "2026-12-18 logistics-service MySQL 硬盘占用超过90%-Critical"
+
+    redis = sm.parse_alert_card(_make_bot_msg(message_id="om_2", position=2, content=REDIS_MULTI_APP_CARD))
+    assert redis is not None
+    assert (
+        sm.build_wiki_doc_title(
+            redis,
+            [{"name": "opt-foundation-service"}, {"name": "opt-foundation-write-service"}],
+        )
+        == "2026-12-17 opt-foundation-service,opt-foundation-write-service Redis 网络带宽将达到极限-Critical"
+    )
+    assert (
+        sm.build_wiki_doc_title(
+            redis,
+            [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+        )
+        == "2026-12-17 a,b等3个应用 Redis 网络带宽将达到极限-Critical"
+    )
+
+    raw_md = (
+        "源码见 [SFHztFacade.java](file:///Users/zhanglei/Projects/rere/opt-logistics/SFHztFacade.java#L45) "
+        "与 <tag> 和 `<inline>`\n```text\n<keep_raw>\n```"
+    )
+    sanitized = sm.sanitize_markdown_for_feishu_doc(raw_md)
+    assert "file://" not in sanitized
+    assert "`SFHztFacade.java`" in sanitized
+    assert r"\<tag>" in sanitized
+    assert "`<inline>`" in sanitized
+    assert "<keep_raw>" in sanitized
+
+
+def test_feishu_wiki_publisher_creates_year_and_reuses_existing(monkeypatch):
+    alert = sm.parse_alert_card(_make_bot_msg(message_id="om_1", position=1, content=MYSQL_ALERT_CARD))
+    assert alert is not None
+    diagnosis = sm.DiagnosisResult(ok=True, markdown="### 1. 现象与影响评估\n已恢复")
+
+    # Scenario 1: year node does not exist -> creates "2026", creates doc, resolves /wiki/ URL.
+    commands: list[list[str]] = []
+    responses = [
+        {"ok": True, "data": {"space_id": "7127468614953009154", "node_token": "FFOTwSKGOi1X6ckl4qmctojrnFe"}},
+        {"ok": True, "data": {"nodes": [], "has_more": False}},
+        {"ok": True, "data": {"node_token": "YEAR_2026_NODE", "title": "2026"}},
+        {
+            "ok": True,
+            "data": {
+                "document": {"document_id": "doxcnReport1", "url": "https://atrenew.feishu.cn/docx/doxcnReport1"},
+                "warnings": [],
+            },
+        },
+        {"ok": True, "data": {"node_token": "WIKI_REPORT_1", "space_id": "7127468614953009154"}},
+    ]
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return CompletedProcess(cmd, 0, stdout=json.dumps(responses.pop(0)), stderr="")
+
+    monkeypatch.setattr(sm.subprocess, "run", fake_run)
+    pub = sm.FeishuWikiPublisher(lark_cli_binary="/nvm/lark-cli", parent_node_token=sm.DEFAULT_WIKI_PARENT_URL)
+    res1 = pub.publish_report(alert, [{"name": "logistics-service", "team": "平台研发-运营仓储"}], diagnosis)
+
+    assert res1.ok is True
+    assert res1.year == "2026"
+    assert res1.year_created is True
+    assert res1.year_node_token == "YEAR_2026_NODE"
+    assert res1.url == "https://atrenew.feishu.cn/wiki/WIKI_REPORT_1"
+    assert res1.title == "2026-12-18 logistics-service MySQL 硬盘占用超过90%-Critical"
+    assert "+node-create" in commands[2]
+    assert "--parent-token" in commands[3]
+    assert commands[3][commands[3].index("--parent-token") + 1] == "YEAR_2026_NODE"
+
+    # Scenario 2: year node already exists ("2026年") -> reuses it without +node-create!
+    commands.clear()
+    responses2 = [
+        {"ok": True, "data": {"nodes": [{"title": "2026年", "node_token": "YEAR_2026_EXIST"}], "has_more": False}},
+        {
+            "ok": True,
+            "data": {
+                "document": {"document_id": "doxcnReport2", "url": "https://atrenew.feishu.cn/docx/doxcnReport2"},
+                "warnings": [],
+            },
+        },
+        {"ok": True, "data": {"node_token": "WIKI_REPORT_2", "space_id": "7127468614953009154"}},
+    ]
+    monkeypatch.setattr(
+        sm.subprocess,
+        "run",
+        lambda cmd, **kw: (commands.append(cmd), CompletedProcess(cmd, 0, stdout=json.dumps(responses2.pop(0)), stderr=""))[1],
+    )
+    res2 = pub.publish_report(alert, [{"name": "logistics-service"}], diagnosis)
+    assert res2.ok is True
+    assert res2.year_created is False
+    assert res2.year_node_token == "YEAR_2026_EXIST"
+    assert not any("+node-create" in c for c in commands)
+
+
+def test_monitor_includes_wiki_link_on_success_and_warns_on_wiki_failure(tmp_path):
+    class FakeWikiPublisher:
+        def __init__(self, result: sm.WikiDocResult):
+            self.result = result
+            self.calls = 0
+
+        def publish_report(self, alert, matched_apps, diagnosis, *, tool_issues=None, dry_run=False):
+            self.calls += 1
+            return self.result
+
+    state_file = tmp_path / "state.json"
+    sm.save_state({"initialized": True, "last_message_position": 300}, state_file)
+    page = [_make_bot_msg(message_id="om_301", position=301, content=MYSQL_ALERT_CARD)]
+
+    full_md = (
+        "### 1. 现象与影响评估\n"
+        "- **核心结论**：已恢复，业务零受损。\n"
+        "- **细节**：峰值 92%。\n"
+        "  - 冗长子条目不应出现在精简私信中\n\n"
+        "### 2. 异常链路\n"
+        "```text\nA -> B -> C\n```\n\n"
+        "### 3. 根因分析\n"
+        "- **核心根因（置信度：高）**：大表 DDL 回放导致磁盘膨胀。\n\n"
+        "### 4. 现阶段最快止血方案\n"
+        "- 在线扩容云盘或摘除只读流量。\n\n"
+        "### 5. 关键核验证据\n"
+        "- 详细证据 12345\n"
+    )
+
+    # Success case -> DM is concise (only Phenomenon + Root Cause + clickable Wiki links; omits chain/mitigation/evidence)
+    notifier_ok = FakeNotifier()
+    pub_ok = FakeWikiPublisher(
+        sm.WikiDocResult(
+            ok=True,
+            title="2026-12-18 logistics-service MySQL 硬盘占用超过90%-Critical",
+            year="2026",
+            url="https://atrenew.feishu.cn/wiki/WIKI_OK_1",
+            document_id="doxcn1",
+            node_token="WIKI_OK_1",
+            year_node_token="YEAR_2026",
+        )
+    )
+    mon_ok = sm.SreAlertMonitor(
+        reader=FakeReader(pages=[page]),
+        ownership=FakeOwnership({"logistics-service": {"name": "logistics-service", "team": "平台研发-运营仓储"}}),
+        diagnoser=FakeDiagnoser(sm.DiagnosisResult(ok=True, markdown=full_md)),
+        notifier=notifier_ok,
+        wiki_publisher=pub_ok,
+        state_file=state_file,
+        archive_dir=tmp_path / "archive1",
+        rere_dir=tmp_path,
+    )
+    out_ok = mon_ok.poll_once()
+    assert out_ok["analyzed"] == 1
+    assert pub_ok.calls == 1
+    dm_ok = notifier_ok.calls[0]["markdown"]
+    assert "https://atrenew.feishu.cn/wiki/WIKI_OK_1" in dm_ok
+    assert "**现象**" in dm_ok
+    assert "**根因**" in dm_ok
+    assert "大表 DDL 回放" in dm_ok
+    assert "冗长子条目不应出现在精简私信中" not in dm_ok
+    assert "A -> B -> C" not in dm_ok
+    assert "在线扩容云盘" not in dm_ok
+    assert "详细证据 12345" not in dm_ok
+    assert out_ok["results"][0]["wiki_doc"]["url"] == "https://atrenew.feishu.cn/wiki/WIKI_OK_1"
+
+    # Failure case -> DM still sent, includes prominent tool warning for Wiki AND fallback mitigation!
+    state_file2 = tmp_path / "state2.json"
+    sm.save_state({"initialized": True, "last_message_position": 300}, state_file2)
+    notifier_err = FakeNotifier()
+    pub_err = FakeWikiPublisher(
+        sm.WikiDocResult(
+            ok=False,
+            title="2026-12-18 logistics-service MySQL 硬盘占用超过90%-Critical",
+            year="2026",
+            error="飞书知识库操作失败（131006 权限不足）",
+        )
+    )
+    mon_err = sm.SreAlertMonitor(
+        reader=FakeReader(pages=[page]),
+        ownership=FakeOwnership({"logistics-service": {"name": "logistics-service", "team": "平台研发-运营仓储"}}),
+        diagnoser=FakeDiagnoser(sm.DiagnosisResult(ok=True, markdown=full_md)),
+        notifier=notifier_err,
+        wiki_publisher=pub_err,
+        state_file=state_file2,
+        archive_dir=tmp_path / "archive2",
+        rere_dir=tmp_path,
+    )
+    out_err = mon_err.poll_once()
+    assert out_err["analyzed"] == 1
+    dm_err = notifier_err.calls[0]["markdown"]
+    assert "【工具不可用提醒】" in dm_err
+    assert "飞书知识库文档" in dm_err
+    assert "131006" in dm_err
+    assert "**现阶段最快止血方案**" in dm_err
+    assert "在线扩容云盘" in dm_err
+
+
+def test_fast_context_collector_and_prompt_cheat_sheet(tmp_path, monkeypatch):
+    mcp_cfg = tmp_path / "mcp.json"
+    mcp_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "grafana": {
+                        "env": {
+                            "GRAFANA_URL": "https://grafana.example.com",
+                            "GRAFANA_SERVICE_ACCOUNT_TOKEN": "glsa_test_only",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_run(cmd, **kwargs):
+        if "cockpit" in cmd[0]:
+            if "workload" in cmd:
+                return CompletedProcess(cmd, 0, stdout=json.dumps([{"Name": "logistics-service-v1", "Ready": "6/6", "Age": "10h"}]), stderr="")
+            if "pod" in cmd:
+                return CompletedProcess(cmd, 0, stdout=json.dumps([{"Name": "pod-1", "Status": "Running", "RestartCount": "0"}]), stderr="")
+            if "release" in cmd:
+                return CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "ID": "381398",
+                                "Cluster": "prod-jd-cloud",
+                                "Version": "v20261217",
+                                "CommitID": "b8a6f5d7",
+                                "DeployedAt": "2026-12-17 20:05:39",
+                                "ReleaseStatus": "Succeeded",
+                                "Name": "ITC-84217",
+                            }
+                        ]
+                    ),
+                    stderr="",
+                )
+        if "ve" in cmd[0]:
+            return CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "data": {
+                            "AnalysisResult": {
+                                "Data": [{"topic": "opt-logistics", "cnt": "2", "total": "100", "err5xx": "0", "snippet": "ReadTimeout"}]
+                            }
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        if cmd[0] == "git":
+            return CompletedProcess(cmd, 0, stdout="b8a6f5d7 2026-12-17 李祥 Merge branch itc-84217\n", stderr="")
+        return CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(sm.subprocess, "run", fake_run)
+
+    def prom_handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("query", "")
+        if "database:disk:util" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "result": [
+                            {
+                                "metric": {"alias": "prod_logistics_ro1"},
+                                "values": [[1797530000, "63"], [1797542000, "92"], [1797552000, "57"]],
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+
+    alert = sm.parse_alert_card(_make_bot_msg(message_id="om_1", position=1, content=MYSQL_ALERT_CARD))
+    assert alert is not None
+    with httpx.Client(transport=httpx.MockTransport(prom_handler)) as http_client:
+        collector = sm.FastContextCollector(
+            cockpit_binary="/opt/homebrew/bin/cockpit",
+            ve_binary="/nvm/bin/ve",
+            mcp_config_path=mcp_cfg,
+            http_client=http_client,
+        )
+        ctx_md, elapsed = collector.collect(
+            alert,
+            [{"name": "logistics-service", "team": "平台研发-运营仓储"}],
+            {"logistics-service": str(tmp_path / "opt-logistics")},
+        )
+
+    assert elapsed >= 0
+    assert "logistics-service-v1" in ctx_md
+    assert "381398" in ctx_md
+    assert "prod_logistics_ro1" in ctx_md
+    assert "峰 92" in ctx_md
+    assert "opt-logistics=2" in ctx_md
+    assert "ReadTimeout" in ctx_md
+    assert "b8a6f5d7" in ctx_md
+
+    prompt = sm.build_diagnosis_prompt(
+        alert,
+        [{"name": "logistics-service", "team": "平台研发-运营仓储"}],
+        {"logistics-service": str(tmp_path / "opt-logistics")},
+        fast_context_markdown=ctx_md,
+    )
+    assert sm.PROMETHEUS_DATASOURCE_UID in prompt
+    assert sm.CLOUDMONITOR_DATASOURCE_UID in prompt
+    assert sm.LOG_METRICS_DATASOURCE_UID in prompt
+    assert sm.TIDB_PROMETHEUS_DATASOURCE_UID in prompt
+    assert "不要再调" in prompt
+    assert "已预采的一手线上快照" in prompt
+    assert "logistics-service-v1" in prompt
+    for expected_metric in (
+        "traces_span_metrics_events_total",
+        "hikaricp_connections_",
+        "tomcat_threads_",
+        "feign_client_",
+        "redis:proxy:",
+        "database:long_transaction:",
+        "ob_sysstat",
+        "es:node:",
+        "mongo:instance:",
+        "kafka:normalized:",
+        "AliyunRocketmq_",
+        "app_xxl_job_",
+    ):
+        assert expected_metric in prompt
+
+
+def test_fast_context_collector_routes_redis_mq_error_and_middleware_metrics(tmp_path, monkeypatch):
+    mcp_cfg = tmp_path / "mcp.json"
+    mcp_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "grafana": {
+                        "env": {
+                            "GRAFANA_URL": "https://grafana.example.com",
+                            "GRAFANA_SERVICE_ACCOUNT_TOKEN": "glsa_test_only",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sm.subprocess, "run", lambda cmd, **kw: CompletedProcess(cmd, 0, stdout="[]", stderr=""))
+
+    seen_requests: list[tuple[str, str]] = []
+
+    def prom_handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("query", "")
+        seen_requests.append((req.url.path, q))
+        if "redis:proxy:net_in" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "result": [
+                            {
+                                "metric": {"alias": "prod_opt-foundation-service"},
+                                "values": [[1797530000, "12.5"], [1797542000, "49.8"]],
+                            }
+                        ]
+                    },
+                },
+            )
+        if "AliyunRocketmq_ConsumerLagLatencyPerGidTopic" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "result": [
+                            {
+                                "metric": {"groupId": "GID_pay_order", "topic": "topic_pay_order"},
+                                "values": [[1797530000, "18.5"]],
+                            }
+                        ]
+                    },
+                },
+            )
+        if "traces_span_metrics_events_total" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "result": [
+                            {
+                                "metric": {
+                                    "span_name": "POST /pay/order",
+                                    "exception_type": "SQLTransientConnectionException",
+                                    "url_full_path": "/pay/order",
+                                },
+                                "values": [[1797530000, "3.2"]],
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+
+    # 1. Redis bandwidth alert -> collects redis:proxy:net_in/out + primary app JVM/Hikari/Istio
+    redis_alert = sm.parse_alert_card(_make_bot_msg(message_id="om_r1", position=1, content=REDIS_MULTI_APP_CARD))
+    assert redis_alert is not None
+    with httpx.Client(transport=httpx.MockTransport(prom_handler)) as http_client:
+        collector = sm.FastContextCollector(mcp_config_path=mcp_cfg, http_client=http_client)
+        ctx_redis, _ = collector.collect(redis_alert, [{"name": "opt-foundation-service"}], {})
+    assert "Redis Proxy 入向带宽" in ctx_redis
+    assert "49.8" in ctx_redis
+    assert any("redis:proxy:net_out" in q for _, q in seen_requests)
+    assert any("jvm_memory_used_bytes" in q for _, q in seen_requests)
+    assert any("hikaricp_connections_active" in q for _, q in seen_requests)
+
+    # 2. RocketMQ alert -> queries CloudMonitor datasource (0gMr-BdVk) with extracted GID_ filter
+    seen_requests.clear()
+    mq_card = (
+        '<card title="生产MQ消费延迟时间过长">\n'
+        "「pro」\n"
+        "MQ\n\n"
+        "**prod-mq**\n"
+        "时间\n\n"
+        "**2026-12-18 10:00:00**\n"
+        "编号\n\n"
+        "mq-001\n"
+        "负责团队\n\n"
+        "**平台研发-支付组**\n"
+        "相关应用\n\n"
+        "**pay-trade-service**\n"
+        "等级\n\n"
+        "**Critical**\n"
+        "---\n"
+        "消费组 GID_pay_order 延迟超过 15 分钟\n"
+        "</card>"
+    )
+    mq_alert = sm.parse_alert_card(_make_bot_msg(message_id="om_mq1", position=2, content=mq_card))
+    assert mq_alert is not None
+    with httpx.Client(transport=httpx.MockTransport(prom_handler)) as http_client:
+        collector = sm.FastContextCollector(mcp_config_path=mcp_cfg, http_client=http_client)
+        ctx_mq, _ = collector.collect(mq_alert, [{"name": "pay-trade-service"}], {})
+    assert "RocketMQ 消费延迟" in ctx_mq
+    assert "GID_pay_order" in ctx_mq
+    assert any(sm.CLOUDMONITOR_DATASOURCE_UID in path and 'groupId="GID_pay_order"' in q for path, q in seen_requests)
+
+    # 3. App error alert -> queries OTel span error metrics + Feign errors
+    seen_requests.clear()
+    err_card = (
+        '<card title="应用错误请求速率[每秒错误数]过高">\n'
+        "「pro」\n"
+        "服务\n\n"
+        "**pay-trade-service**\n"
+        "时间\n\n"
+        "**2026-12-18 11:00:00**\n"
+        "编号\n\n"
+        "err-001\n"
+        "负责团队\n\n"
+        "**平台研发-支付组**\n"
+        "相关应用\n\n"
+        "**pay-trade-service**\n"
+        "等级\n\n"
+        "**Critical**\n"
+        "---\n"
+        "应用错误请求速率过高\n"
+        "</card>"
+    )
+    err_alert = sm.parse_alert_card(_make_bot_msg(message_id="om_e1", position=3, content=err_card))
+    assert err_alert is not None
+    with httpx.Client(transport=httpx.MockTransport(prom_handler)) as http_client:
+        collector = sm.FastContextCollector(mcp_config_path=mcp_cfg, http_client=http_client)
+        ctx_err, _ = collector.collect(err_alert, [{"name": "pay-trade-service"}], {})
+    assert "SQLTransientConnectionException" in ctx_err
+    assert any("feign_client_response_code_total" in q for _, q in seen_requests)
+
+    # 4. OceanBase & XXL-JOB routing
+    seen_requests.clear()
+    ob_card = (
+        '<card title="OceanBase 租户CPU使用率超限-Critical">\n'
+        "「pro」\n"
+        "OceanBase\n\n"
+        "**risk_decision**\n"
+        "时间\n\n"
+        "**2026-12-18 12:00:00**\n"
+        "编号\n\n"
+        "ob-001\n"
+        "负责团队\n\n"
+        "**平台研发-风控组**\n"
+        "相关应用\n\n"
+        "**content-audit-service**\n"
+        "等级\n\n"
+        "**Critical**\n"
+        "---\n"
+        "OceanBase CPU 超限\n"
+        "</card>"
+    )
+    ob_alert = sm.parse_alert_card(_make_bot_msg(message_id="om_ob1", position=4, content=ob_card))
+    assert ob_alert is not None
+    with httpx.Client(transport=httpx.MockTransport(prom_handler)) as http_client:
+        collector = sm.FastContextCollector(mcp_config_path=mcp_cfg, http_client=http_client)
+        collector.collect(ob_alert, [{"name": "content-audit-service"}], {})
+    assert any('ob_sysstat{stat_id="140013"' in q and "risk_decision" in q for _, q in seen_requests)
+    assert any("ob_clog_max_sync_delay_seconds" in q for _, q in seen_requests)
+
+
+
 

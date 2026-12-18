@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LABEL = "com.octopus.assistant.sre-alert-monitor"
 DEFAULT_CHAT_ID = "oc_f1b0face2a3826cec0af304c95f9bd8b"
 DEFAULT_RECIPIENT_OPEN_ID = "ou_b89c9e16a3f9fb0ebd6509ab701af391"
+DEFAULT_WIKI_PARENT = "https://atrenew.feishu.cn/wiki/FFOTwSKGOi1X6ckl4qmctojrnFe"
 DEFAULT_POLL_INTERVAL = 30
 DEFAULT_DIAGNOSIS_TIMEOUT = 420
 DEFAULT_AGY_EFFORT = "medium"
@@ -272,6 +273,7 @@ def make_definition(
     *,
     chat_id: str = DEFAULT_CHAT_ID,
     recipient_open_id: str = DEFAULT_RECIPIENT_OPEN_ID,
+    wiki_parent: str = DEFAULT_WIKI_PARENT,
     poll_interval: int = DEFAULT_POLL_INTERVAL,
     diagnosis_timeout: int = DEFAULT_DIAGNOSIS_TIMEOUT,
     effort: str = DEFAULT_AGY_EFFORT,
@@ -318,6 +320,8 @@ def make_definition(
         chat_id,
         "--recipient",
         recipient_open_id,
+        "--wiki-parent",
+        wiki_parent,
         "--poll-interval",
         str(poll_interval),
         "--diagnosis-timeout",
@@ -366,6 +370,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("action", choices=["install", "status", "stop", "restart"])
     parser.add_argument("--chat-id", default=DEFAULT_CHAT_ID, help="飞书监听群 chat_id")
     parser.add_argument("--recipient", default=DEFAULT_RECIPIENT_OPEN_ID, help="飞书私聊收件人 open_id")
+    parser.add_argument("--wiki-parent", default=DEFAULT_WIKI_PARENT, help="归档飞书文档的知识库父节点 URL 或 token")
     parser.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL, help="轮询间隔（秒）")
     parser.add_argument("--diagnosis-timeout", type=int, default=DEFAULT_DIAGNOSIS_TIMEOUT, help="单次诊断超时（秒）")
     parser.add_argument("--effort", default=DEFAULT_AGY_EFFORT, choices=["low", "medium", "high", "xhigh", "max"])
@@ -401,6 +406,7 @@ def main(argv: list[str] | None = None) -> None:
     definition = make_definition(
         chat_id=args.chat_id,
         recipient_open_id=args.recipient,
+        wiki_parent=args.wiki_parent,
         poll_interval=args.poll_interval,
         diagnosis_timeout=args.diagnosis_timeout,
         effort=args.effort,

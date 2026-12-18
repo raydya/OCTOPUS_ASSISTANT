@@ -17,9 +17,10 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -32,6 +33,8 @@ DEFAULT_CHAT_NAME = "【PRO】SRE 告警"
 DEFAULT_ALERT_BOT_APP_ID = "cli_a33429f8ed3cd00e"
 DEFAULT_ALERT_BOT_NAME = "技术工程平台"
 DEFAULT_RECIPIENT_OPEN_ID = "ou_b89c9e16a3f9fb0ebd6509ab701af391"
+DEFAULT_WIKI_PARENT_URL = "https://atrenew.feishu.cn/wiki/FFOTwSKGOi1X6ckl4qmctojrnFe"
+DEFAULT_WIKI_PARENT_NODE_TOKEN = "FFOTwSKGOi1X6ckl4qmctojrnFe"
 DEFAULT_RERE_DIR = Path.home() / "Projects" / "rere"
 DEFAULT_MCP_CONFIG = Path.home() / ".gemini" / "config" / "mcp_config.json"
 DEFAULT_VE_PROFILE = "default"
@@ -39,7 +42,19 @@ DEFAULT_ALIYUN_PROFILE = "company-cli-user"
 DEFAULT_ALIYUN_REGION = "cn-hangzhou"
 DEFAULT_ALIYUN_DMS_TID = "2359"
 DEFAULT_GITLAB_HOST = "code.aihuishou.com"
+TLS_ACCESS_TOPIC_ID = "ba3aa770-1d4f-449c-85e2-b6524ee1fe2f"
+TLS_INFO_TOPIC_ID = "7c3b7392-0b54-4258-b218-1a8c222f9221"
+TLS_WARN_TOPIC_ID = "edb54b65-4529-46c4-8b5d-cb03da9c84a5"
 TLS_ERROR_TOPIC_ID = "0995873f-2cd2-4aae-b5f7-353e4b227436"
+PROMETHEUS_DATASOURCE_UID = "fftmr3orskum8a"
+CLOUDMONITOR_DATASOURCE_UID = "0gMr-BdVk"
+LOG_METRICS_DATASOURCE_UID = "EHpoVN5Ik"
+TIDB_PROMETHEUS_DATASOURCE_UID = "Zu2SWmvSz"
+ISTIO_GATEWAY_SH_UID = "dfxosjify1og0e"
+ISTIO_GATEWAY_BJ_UID = "afz77qtgxm48wb"
+DEFAULT_ROCKETMQ_INSTANCE_ID = "MQ_INST_1750351075052908_E13FCQxx"
+DEFAULT_PROD_CLUSTER = "prod-jd-cloud"
+DEFAULT_PROD_NAMESPACE = "java-service"
 
 RUNTIME_DIR = ROOT / ".data" / "sre-alert-monitor"
 STATE_FILE = RUNTIME_DIR / "state.json"
@@ -62,6 +77,11 @@ MAX_FEISHU_MARKDOWN_CHARS = 12000
 
 OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]{1,128}$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]{1,128}$")
+WIKI_URL_TOKEN_RE = re.compile(r"/wiki/([A-Za-z0-9_-]{8,128})")
+WIKI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+DATE_PREFIX_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+FILE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
+XML_TAG_IN_MD_RE = re.compile(r"<(?=[A-Za-z/!])")
 CARD_RE = re.compile(r'<card\s+title="([^"]+)">(.*?)</card>', re.DOTALL)
 TAG_RE = re.compile(r"「([^」]+)」")
 DETAIL_URL_RE = re.compile(r"https://crane\.aihuishou\.com/dev/alert/\S+")
@@ -79,9 +99,12 @@ RESOURCE_FIELD_KEYS = (
     "Kafka",
     "MQ",
     "ES",
+    "Elasticsearch",
     "MongoDB",
     "ClickHouse",
     "OceanBase",
+    "TiDB",
+    "DTS",
     "主机",
     "节点",
     "集群",
@@ -109,6 +132,10 @@ class DeliveryError(MonitorError):
     def __init__(self, message: str, *, uncertain: bool = False):
         super().__init__(message)
         self.uncertain = uncertain
+
+
+class WikiPublishError(MonitorError):
+    """Failed to publish analysis report to Feishu Wiki."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +184,24 @@ class ToolStatus:
     fix: str | None = None
     source: str = "preflight"
     duration_seconds: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class WikiDocResult:
+    ok: bool
+    title: str
+    year: str
+    url: str | None = None
+    document_id: str | None = None
+    node_token: str | None = None
+    year_node_token: str | None = None
+    year_created: bool = False
+    dry_run: bool = False
+    error: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -791,6 +836,8 @@ class ToolHealthProber:
         aliyun_binary: str = "aliyun",
         glab_binary: str = "glab",
         agy_binary: str = "agy",
+        lark_cli_binary: str | None = None,
+        wiki_parent_node_token: str | None = None,
         rere_dir: Path = DEFAULT_RERE_DIR,
         mcp_config_path: Path = DEFAULT_MCP_CONFIG,
         timeout_seconds: float = DEFAULT_TOOL_PROBE_TIMEOUT_SECONDS,
@@ -801,6 +848,10 @@ class ToolHealthProber:
         self.aliyun_binary = aliyun_binary
         self.glab_binary = glab_binary
         self.agy_binary = agy_binary
+        self.lark_cli_binary = lark_cli_binary
+        self.wiki_parent_node_token = (
+            normalize_wiki_node_token(wiki_parent_node_token) if wiki_parent_node_token else None
+        )
         self.rere_dir = rere_dir
         self.mcp_config_path = mcp_config_path
         self.timeout_seconds = timeout_seconds
@@ -1020,8 +1071,59 @@ class ToolHealthProber:
             return ToolStatus(name, True, "core", duration_seconds=0.0)
         return ToolStatus(name, False, "core", "未找到可执行的 agy", fix, duration_seconds=0.0)
 
+    def probe_feishu_wiki(self) -> ToolStatus:
+        name = "飞书知识库文档 (lark-cli wiki/docs)"
+        fix = "检查 lark-cli user 登录态及目标知识库节点访问权限（lark-cli auth status）"
+        started = time.monotonic()
+        lark_bin = self.lark_cli_binary or "lark-cli"
+        token = self.wiki_parent_node_token or DEFAULT_WIKI_PARENT_NODE_TOKEN
+        extra_env = {
+            "LARK_CLI_NO_PROXY_WARN": "1",
+            "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
+            "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1",
+        }
+        try:
+            proc = subprocess.run(
+                [
+                    lark_bin,
+                    "wiki",
+                    "+node-get",
+                    "--node-token",
+                    token,
+                    "--as",
+                    "user",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                env=_subprocess_env([lark_bin], extra_env),
+            )
+        except FileNotFoundError:
+            return ToolStatus(name, False, "core", "未找到 lark-cli 可执行文件", fix, duration_seconds=round(time.monotonic() - started, 2))
+        except subprocess.TimeoutExpired:
+            return ToolStatus(name, False, "core", "飞书知识库探测超时", fix, duration_seconds=round(time.monotonic() - started, 2))
+        except OSError:
+            return ToolStatus(name, False, "core", "执行 lark-cli wiki 探测失败", fix, duration_seconds=round(time.monotonic() - started, 2))
+
+        dur = round(time.monotonic() - started, 2)
+        payload = _parse_json_envelope(proc.stdout) or _parse_json_envelope(proc.stderr)
+        if proc.returncode == 0 and isinstance(payload, dict) and payload.get("ok") is True:
+            data = payload.get("data")
+            if isinstance(data, dict) and data.get("space_id"):
+                return ToolStatus(name, True, "core", duration_seconds=dur)
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err, dict):
+            detail = " / ".join(str(err.get(k)) for k in ("type", "code", "message") if err.get(k))
+            reason = _sanitize_error_line(detail) or f"exit={proc.returncode}"
+        else:
+            detail = _sanitize_error_line(f"{proc.stderr}\n{proc.stdout}")
+            reason = f"exit={proc.returncode}" + (f"（{detail}）" if detail else "")
+        return ToolStatus(name, False, "core", reason, fix, duration_seconds=dur)
+
     def probe_all(self) -> list[ToolStatus]:
-        probes = (
+        probes: list[Any] = [
             self.probe_cockpit,
             self.probe_tls,
             self.probe_grafana,
@@ -1029,7 +1131,9 @@ class ToolHealthProber:
             self.probe_aliyun_dms,
             self.probe_glab,
             self.probe_rere_dir,
-        )
+        ]
+        if self.wiki_parent_node_token:
+            probes.append(self.probe_feishu_wiki)
         with ThreadPoolExecutor(max_workers=len(probes)) as pool:
             futures = [pool.submit(fn) for fn in probes]
             return [fut.result() for fut in futures]
@@ -1086,6 +1190,8 @@ def _canonical_tool_key(tool_name: str) -> str:
         return "gitlab"
     if "apollo" in lower:
         return "apollo"
+    if "wiki" in lower or "知识库" in lower:
+        return "feishu_wiki"
     if "rere" in lower or "本地" in lower and "源码" in lower:
         return "rere_dir"
     if "agy" in lower:
@@ -1129,11 +1235,814 @@ def merge_tool_issues(*groups: list[ToolStatus]) -> list[ToolStatus]:
     return merged
 
 
+def _parse_cst_datetime(text: str) -> datetime | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for pattern, fmt in (
+        (r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", "%Y-%m-%d %H:%M:%S"),
+        (r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})", "%Y-%m-%d %H:%M"),
+    ):
+        match = re.search(pattern, raw)
+        if match:
+            try:
+                return datetime.strptime(match.group(1), fmt).replace(tzinfo=TIMEZONE)
+            except ValueError:
+                continue
+    return None
+
+
+def _fmt_num(val: float) -> str:
+    if abs(val) >= 1000 or val == int(val):
+        return f"{val:.0f}"
+    if abs(val) >= 10:
+        return f"{val:.1f}"
+    return f"{val:.2f}"
+
+
+def _fmt_ts_hm(ts_sec: float) -> str:
+    return datetime.fromtimestamp(ts_sec, tz=TIMEZONE).strftime("%m-%d %H:%M")
+
+
+def _safe_prom_val(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "", (value or "").strip())
+
+
+def _mysql_base_alias(instance_name: str) -> str:
+    cleaned = _safe_prom_val(instance_name)
+    if not cleaned:
+        return ""
+    return re.sub(r"(_for_bi|_ro\d*|_slave\d*|_readonly\d*)$", "", cleaned) or cleaned
+
+
+def _candidate_tls_topics(matched_apps: list[dict[str, Any]], local_repos: dict[str, str]) -> list[str]:
+    seen: set[str] = set()
+    topics: list[str] = []
+
+    def _add(name: str) -> None:
+        clean = re.sub(r"[^A-Za-z0-9_.-]", "", (name or "").strip())
+        if clean and clean not in seen:
+            seen.add(clean)
+            topics.append(clean)
+
+    for m in matched_apps:
+        app = str(m.get("name") or "").strip()
+        _add(app)
+        if app in local_repos:
+            _add(Path(local_repos[app]).name)
+        for suffix in ("-service", "-api-service"):
+            if app.endswith(suffix):
+                stem = app[: -len(suffix)]
+                _add(stem)
+                _add(f"opt-{stem}")
+    return topics[:8]
+
+
+class FastContextCollector:
+    """Concurrently pre-collect read-only Cockpit, Prometheus, TLS, and Git snapshots before `agy` starts."""
+
+    def __init__(
+        self,
+        *,
+        cockpit_binary: str = "cockpit",
+        ve_binary: str = "ve",
+        mcp_config_path: Path = DEFAULT_MCP_CONFIG,
+        timeout_seconds: float = 8.0,
+        http_client: httpx.Client | None = None,
+    ):
+        self.cockpit_binary = cockpit_binary
+        self.ve_binary = ve_binary
+        self.mcp_config_path = mcp_config_path
+        self.timeout_seconds = timeout_seconds
+        self.http_client = http_client
+
+    def _run_cmd(self, cmd: list[str], *, cwd: str | None = None) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                env=_subprocess_env([cmd[0]]),
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return 1, "", ""
+
+    def _collect_cockpit_app(self, app: str) -> list[str]:
+        lines: list[str] = []
+        wl_rc, wl_out, _ = self._run_cmd(
+            [
+                self.cockpit_binary,
+                "service",
+                "workload",
+                "list",
+                "--cluster",
+                DEFAULT_PROD_CLUSTER,
+                "--namespace",
+                DEFAULT_PROD_NAMESPACE,
+                "--app",
+                app,
+                "--no-color",
+                "-o",
+                "json",
+            ]
+        )
+        wl_data = _parse_json_envelope(wl_out) if wl_rc == 0 else None
+        if isinstance(wl_data, list):
+            if wl_data:
+                items = [
+                    f"`{w.get('Name')}` (Ready={w.get('Ready')}, Age={w.get('Age')})"
+                    for w in wl_data[:5]
+                    if isinstance(w, dict)
+                ]
+                lines.append(f"- `{app}` Workload ({DEFAULT_PROD_CLUSTER}/{DEFAULT_PROD_NAMESPACE}): {', '.join(items)}")
+            else:
+                lines.append(f"- `{app}` Workload ({DEFAULT_PROD_CLUSTER}/{DEFAULT_PROD_NAMESPACE}): 无")
+
+        pod_rc, pod_out, _ = self._run_cmd(
+            [
+                self.cockpit_binary,
+                "service",
+                "pod",
+                "list",
+                "--cluster",
+                DEFAULT_PROD_CLUSTER,
+                "--namespace",
+                DEFAULT_PROD_NAMESPACE,
+                "--app",
+                app,
+                "--no-color",
+                "-o",
+                "json",
+            ]
+        )
+        pod_data = _parse_json_envelope(pod_out) if pod_rc == 0 else None
+        if isinstance(pod_data, list) and pod_data:
+            running = sum(1 for p in pod_data if isinstance(p, dict) and p.get("Status") == "Running")
+            restarts = sum(_parse_int(p.get("RestartCount")) or 0 for p in pod_data if isinstance(p, dict))
+            unhealthy = [
+                f"{p.get('Name')}({p.get('Status')},R={p.get('RestartCount')})"
+                for p in pod_data
+                if isinstance(p, dict) and (p.get("Status") != "Running" or (_parse_int(p.get("RestartCount")) or 0) > 0)
+            ]
+            extra = f"，异常/重启 Pod: {', '.join(unhealthy[:4])}" if unhealthy else ""
+            lines.append(f"- `{app}` Pods: {running}/{len(pod_data)} Running，总重启={restarts}{extra}")
+
+        rel_rc, rel_out, _ = self._run_cmd(
+            [self.cockpit_binary, "deploy", "release", "list", "--app", app, "--no-color", "-o", "json"]
+        )
+        rel_data = _parse_json_envelope(rel_out) if rel_rc == 0 else None
+        if isinstance(rel_data, list) and rel_data:
+            prod_rels = [r for r in rel_data if isinstance(r, dict) and str(r.get("Cluster") or "").startswith("prod")]
+            chosen = (prod_rels or [r for r in rel_data if isinstance(r, dict)])[:4]
+            rel_bits = [
+                f"ID={r.get('ID')} [{r.get('Cluster')}] {r.get('Version')} commit={r.get('CommitID')} "
+                f"at={r.get('DeployedAt')} status={r.get('ReleaseStatus')} ({r.get('Name')})"
+                for r in chosen
+            ]
+            lines.append(f"- `{app}` 近期发布: " + "；".join(rel_bits))
+        return lines
+
+    def _prom_request(
+        self,
+        client: httpx.Client,
+        base_url: str,
+        endpoint: str,
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        try:
+            resp = client.get(f"{base_url}/{endpoint}", params=params, timeout=self.timeout_seconds)
+            if resp.status_code != 200:
+                return []
+            body = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return []
+        if not isinstance(body, dict) or body.get("status") != "success":
+            return []
+        result = body.get("data", {}).get("result")
+        return [r for r in result if isinstance(r, dict)] if isinstance(result, list) else []
+
+    def _summarize_range_series(
+        self,
+        series_list: list[dict[str, Any]],
+        label_keys: tuple[str, ...],
+        *,
+        max_series: int = 6,
+    ) -> list[str]:
+        lines: list[str] = []
+        for series in series_list[:max_series]:
+            metric = series.get("metric") if isinstance(series.get("metric"), dict) else {}
+            values = series.get("values") if isinstance(series.get("values"), list) else []
+            parsed_pts: list[tuple[float, float]] = []
+            for pt in values:
+                if not isinstance(pt, list) or len(pt) < 2:
+                    continue
+                try:
+                    parsed_pts.append((float(pt[0]), float(pt[1])))
+                except (ValueError, TypeError):
+                    continue
+            if not parsed_pts:
+                continue
+            label_parts = [f"{k}={metric[k]}" for k in label_keys if metric.get(k)]
+            tag = ",".join(label_parts) or "series"
+            first_ts, first_v = parsed_pts[0]
+            last_ts, last_v = parsed_pts[-1]
+            max_ts, max_v = max(parsed_pts, key=lambda x: x[1])
+            min_ts, min_v = min(parsed_pts, key=lambda x: x[1])
+            lines.append(
+                f"  - `{tag}`: 始 {_fmt_num(first_v)} ({_fmt_ts_hm(first_ts)}) → "
+                f"峰 {_fmt_num(max_v)} ({_fmt_ts_hm(max_ts)}) → "
+                f"谷 {_fmt_num(min_v)} ({_fmt_ts_hm(min_ts)}) → "
+                f"末 {_fmt_num(last_v)} ({_fmt_ts_hm(last_ts)})"
+            )
+        return lines
+
+    def _collect_prometheus(
+        self,
+        alert: AlertCard,
+        matched_names: list[str],
+        alert_dt: datetime,
+        now_dt: datetime,
+    ) -> list[str]:
+        g_url, g_tok, cfg_err = _load_grafana_credentials(self.mcp_config_path)
+        if cfg_err or not g_url or not g_tok:
+            return []
+        owns_client = self.http_client is None
+        client = self.http_client or httpx.Client(
+            headers={"Authorization": f"Bearer {g_tok}"},
+            timeout=httpx.Timeout(self.timeout_seconds),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+            follow_redirects=False,
+        )
+        headers = {"Authorization": f"Bearer {g_tok}"}
+        if not owns_client:
+            client.headers.update(headers)
+
+        lines: list[str] = []
+        try:
+            title_lower = alert.title.lower()
+            res_type = (alert.resource_type or "").lower()
+            raw_target = alert.instance_name or alert.resource_target or ""
+            is_mysql = res_type == "mysql" or "mysql" in title_lower
+            is_redis = res_type == "redis" or "redis" in title_lower
+            is_oceanbase = res_type == "oceanbase" or "oceanbase" in title_lower
+            is_es = res_type in {"es", "elasticsearch"} or "elasticsearch" in title_lower or bool(re.search(r"\bes\b", title_lower))
+            is_mongo = res_type == "mongodb" or "mongo" in title_lower
+            is_kafka = res_type == "kafka" or "kafka" in title_lower
+            is_mq = res_type == "mq" or "rocketmq" in title_lower or "mq" in title_lower
+            is_xxl = "xxl" in title_lower
+            is_error_or_latency = any(
+                k in title_lower
+                for k in ("错误", "5xx", "429", "异常", "超时", "失败", "耗时", "支付", "三方", "code", "熔断")
+            )
+            end_sec = int(now_dt.timestamp())
+
+            # (datasource_uid, title, expr, start_sec, step, label_keys)
+            queries: list[tuple[str, str, str, int, int, tuple[str, ...]]] = []
+
+            if is_mysql and raw_target:
+                base_alias = _mysql_base_alias(raw_target)
+                if base_alias:
+                    selector = f'alias=~"{base_alias}.*"'
+                    start_sec = int((alert_dt - timedelta(hours=6)).timestamp())
+                    step = max(300, int((end_sec - start_sec) / 80))
+                    for title, expr in (
+                        ("MySQL CPU 使用率 (%)", f"database:cpu:util{{{selector}}}"),
+                        ("MySQL 磁盘使用率 (%)", f"database:disk:util{{{selector}}}"),
+                        ("MySQL 连接数使用率 (%)", f"database:mysql:connect:util{{{selector}}}"),
+                        ("MySQL 慢查询数 slowlog", f"database:mysql:slowlog:total{{{selector}}}"),
+                        ("MySQL 长事务数", f"database:long_transaction:count{{{selector}}} > 0"),
+                        ("MySQL 行锁等待", f"database:innodb:lock:row:wait{{{selector}}} > 0"),
+                        ("MySQL 用户数据 userdata (KiB)", f"database:mysql:store:userdata{{{selector}}}"),
+                        ("MySQL 日志空间 logdata (KiB)", f"database:mysql:store:logdata{{{selector}}}"),
+                        ("MySQL 临时空间 tmpspace (KiB)", f"database:mysql:store:tmpspace{{{selector}}}"),
+                        ("MySQL 主从延迟 behind_master (s)", f"database:mysql:behind:master{{{selector}}}"),
+                        ("MySQL QPS", f"database:mysql:qps{{{selector}}}"),
+                        ("MySQL TPS", f"database:mysql:tps{{{selector}}}"),
+                        ("MySQL 磁盘 IO 利用率 (%)", f"database:io:util{{{selector}}}"),
+                    ):
+                        queries.append((PROMETHEUS_DATASOURCE_UID, title, expr, start_sec, step, ("alias",)))
+
+            if is_redis and raw_target:
+                alias_clean = _safe_prom_val(raw_target)
+                if alias_clean:
+                    selector = f'alias="{alias_clean}"'
+                    start_sec = int((alert_dt - timedelta(hours=2)).timestamp())
+                    step = max(120, int((end_sec - start_sec) / 80))
+                    for title, expr in (
+                        ("Redis Proxy 入向带宽 (MiB/s)", f"max by (alias) (redis:proxy:net_in{{{selector}}}) / 1048576"),
+                        ("Redis Proxy 出向带宽 (MiB/s)", f"max by (alias) (redis:proxy:net_out{{{selector}}}) / 1048576"),
+                        ("Redis Proxy CPU 使用率 (%)", f"max by (alias) (redis:proxy:cpu_util{{{selector}}})"),
+                        ("Redis Master CPU 使用率 (%)", f'max by (alias) (redis:extend:cpu_util{{{selector}, role="master"}})'),
+                        ("Redis 内存使用率 (%)", f"redis:cluster:memory_usage{{{selector}}}"),
+                        ("Redis 连接数使用率 (%)", f"redis:cluster:conn_usage{{{selector}}}"),
+                        ("Redis 集群入向带宽 net_io_in_per_sec", f"redis:cluster:net_io_in_per_sec{{{selector}}}"),
+                        ("Redis 集群出向带宽 net_io_out_per_sec", f"redis:cluster:net_io_out_per_sec{{{selector}}}"),
+                        ("Redis OPS", f"redis:cluster:instantaneous_ops_per_sec{{{selector}}}"),
+                        ("Redis 淘汰键 evicted_keys", f"redis:cluster:evicted_keys{{{selector}}} > 0"),
+                        ("Redis 慢日志 slowlog_times", f"redis:cluster:slowlog_times{{{selector}}} > 0"),
+                        (
+                            "Redis 故障切换 failover",
+                            f"(redis:cluster:master_in_failover{{{selector}}} > 0) or (redis:cluster:proxy_in_failover{{{selector}}} > 0)",
+                        ),
+                    ):
+                        queries.append((PROMETHEUS_DATASOURCE_UID, title, expr, start_sec, step, ("alias",)))
+
+            if is_oceanbase and raw_target:
+                ob_target = _safe_prom_val(raw_target)
+                if ob_target:
+                    start_sec = int((alert_dt - timedelta(hours=2)).timestamp())
+                    step = max(120, int((end_sec - start_sec) / 80))
+                    for title, expr in (
+                        (
+                            "OceanBase 租户 CPU 使用率 (%)",
+                            f'sum by (ob_cluster_name, tenant_name) (rate(ob_sysstat{{stat_id="140013", tenant_name=~".*{ob_target}.*"}}[5m])) '
+                            f'/ sum by (ob_cluster_name, tenant_name) (ob_sysstat{{stat_id="140005", tenant_name=~".*{ob_target}.*"}}) / 100',
+                        ),
+                        (
+                            "OceanBase 活跃会话数",
+                            f'sum by (ob_cluster_name, tenant_name) (ob_session_active_num{{tenant_name=~".*{ob_target}.*"}})',
+                        ),
+                        (
+                            "OceanBase Clog 同步延迟 (s)",
+                            f'max by (ob_cluster_name, tenant_name) (ob_clog_max_sync_delay_seconds{{tenant_name=~".*{ob_target}.*"}})',
+                        ),
+                        (
+                            "OceanBase MemStore 活跃占比 (%)",
+                            f'sum by (ob_cluster_name, tenant_name) (ob_memstore_active_bytes{{tenant_name=~".*{ob_target}.*"}}) '
+                            f'/ sum by (ob_cluster_name, tenant_name) (ob_memstore_freeze_trigger_bytes{{tenant_name=~".*{ob_target}.*"}}) * 100',
+                        ),
+                    ):
+                        queries.append(
+                            (PROMETHEUS_DATASOURCE_UID, title, expr, start_sec, step, ("ob_cluster_name", "tenant_name"))
+                        )
+
+            if is_es and raw_target:
+                es_alias = _safe_prom_val(raw_target)
+                if es_alias:
+                    selector = f'alias=~".*{es_alias}.*"'
+                    start_sec = int((alert_dt - timedelta(hours=2)).timestamp())
+                    step = max(120, int((end_sec - start_sec) / 80))
+                    for title, expr in (
+                        ("ES 集群状态 (1=异常)", f"es:instance:status{{{selector}}}"),
+                        ("ES 磁盘使用率 (%)", f"max by (alias) (es:node:fs_used_percent_0_100{{{selector}}})"),
+                        ("ES CPU 使用率 (%)", f"max by (alias) (es:container:cpu:util{{{selector}}})"),
+                        ("ES JVM 堆内存使用率 (%)", f"max by (alias) (es:node:jvm_heap_used_percent{{{selector}}})"),
+                        ("ES 查询拒绝数", f"sum by (alias) (es:node:search_rejected{{{selector}}}) > 0"),
+                        ("ES 写入拒绝数", f"sum by (alias) (es:node:write_rejected{{{selector}}}) > 0"),
+                    ):
+                        queries.append((PROMETHEUS_DATASOURCE_UID, title, expr, start_sec, step, ("alias",)))
+
+            if is_mongo and raw_target:
+                mg_alias = _safe_prom_val(raw_target)
+                if mg_alias:
+                    selector = f'alias=~".*{mg_alias}.*"'
+                    start_sec = int((alert_dt - timedelta(hours=2)).timestamp())
+                    step = max(120, int((end_sec - start_sec) / 80))
+                    for title, expr in (
+                        ("MongoDB CPU 使用率 (%)", f"max by (alias) (mongo:instance:cpu_percent{{{selector}}})"),
+                        ("MongoDB 内存使用率 (%)", f"max by (alias) (mongo:instance:mem_percent{{{selector}}})"),
+                        ("MongoDB 磁盘使用率 (%)", f"max by (alias) (mongo:instance:disk_percent{{{selector}}})"),
+                        ("MongoDB 连接数使用率 (%)", f"max by (alias) (mongo:instance:connection_percent{{{selector}}})"),
+                        ("MongoDB 主从切换 ha_flag", f"max by (alias) (mongo:instance:ha_flag{{{selector}}}) > 0"),
+                        ("MongoDB 主从延迟 (s)", f"max by (alias) (mongo:instance:node_time_lag_to_primary{{{selector}}})"),
+                        ("MongoDB QPS", f"sum by (alias) (mongo:instance:op_qps{{{selector}}})"),
+                    ):
+                        queries.append((PROMETHEUS_DATASOURCE_UID, title, expr, start_sec, step, ("alias",)))
+
+            if is_kafka and raw_target:
+                kf_alias = _safe_prom_val(raw_target)
+                if kf_alias:
+                    selector = f'alias=~".*{kf_alias}.*"'
+                    start_sec = int((alert_dt - timedelta(hours=2)).timestamp())
+                    step = max(120, int((end_sec - start_sec) / 80))
+                    queries.append(
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            "Kafka 消费积压 Top5",
+                            f"topk(5, sum by (alias, topic, consumergroup) (kafka:normalized:consumer_lag{{{selector}}}) > 0)",
+                            start_sec,
+                            step,
+                            ("alias", "topic", "consumergroup"),
+                        )
+                    )
+                    queries.append(
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            "Kafka CPU 使用率 (%)",
+                            f"max by (alias) (kafka:normalized:cpu_percent{{{selector}}})",
+                            start_sec,
+                            step,
+                            ("alias",),
+                        )
+                    )
+                    queries.append(
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            "Kafka 磁盘使用率 (%)",
+                            f"max by (alias) (kafka:normalized:disk_percent{{{selector}}})",
+                            start_sec,
+                            step,
+                            ("alias",),
+                        )
+                    )
+
+            if is_mq:
+                mq_start = int((alert_dt - timedelta(hours=2)).timestamp())
+                mq_step = max(120, int((end_sec - mq_start) / 80))
+                haystack = f"{alert.summary} " + " ".join(alert.fields.values())
+                gid_match = re.search(r"\b(GID_[A-Za-z0-9_-]+)\b", haystack)
+                gid_filter = f', groupId="{gid_match.group(1)}"' if gid_match else ""
+                queries.append(
+                    (
+                        CLOUDMONITOR_DATASOURCE_UID,
+                        "RocketMQ 消费延迟 Top5 (分钟)",
+                        f'topk(5, last_over_time(AliyunRocketmq_ConsumerLagLatencyPerGidTopic{{rocketmq_name="pro", instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"{gid_filter}}}[10m]) / 1000 / 60 > 0)',
+                        mq_start,
+                        mq_step,
+                        ("groupId", "topic"),
+                    )
+                )
+                queries.append(
+                    (
+                        CLOUDMONITOR_DATASOURCE_UID,
+                        "RocketMQ 死信增量 Top5 (30m)",
+                        f'topk(5, sum_over_time(AliyunRocketmq_SendDLQMessageCountPerGidTopic{{rocketmq_name="pro", instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"{gid_filter}}}[30m]) > 0)',
+                        mq_start,
+                        mq_step,
+                        ("groupId", "topic"),
+                    )
+                )
+                queries.append(
+                    (
+                        CLOUDMONITOR_DATASOURCE_UID,
+                        "RocketMQ 实例限流 (Send/Receive)",
+                        f'(AliyunRocketmq_ThrottledSendRequestsPerInstance{{instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"}} > 0) or '
+                        f'(AliyunRocketmq_ThrottledReceiveRequestsPerInstance{{instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"}} > 0)',
+                        mq_start,
+                        mq_step,
+                        ("instanceId",),
+                    )
+                )
+
+            # Always include primary app core K8s/Istio/JVM/Pool/Thread health
+            primary_app = matched_names[0] if matched_names else ""
+            if primary_app:
+                safe_app = _safe_prom_val(primary_app)
+                app_start = int((alert_dt - timedelta(hours=2)).timestamp())
+                app_step = max(60, int((end_sec - app_start) / 90))
+                queries.extend(
+                    [
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} Deployment 就绪副本数",
+                            f'kube_deployment_status_replicas_ready{{deployment=~"{safe_app}.*"}}',
+                            app_start,
+                            app_step,
+                            ("deployment",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} Istio 5xx 速率 (req/s)",
+                            f'sum by (destination_workload, response_code) (rate(istio_requests_total{{destination_workload=~"{safe_app}.*", reporter="destination", response_code=~"5.."}}[5m])) > 0',
+                            app_start,
+                            app_step,
+                            ("destination_workload", "response_code"),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} Istio 总请求速率 (req/s)",
+                            f'sum by (destination_workload) (rate(istio_requests_total{{destination_workload=~"{safe_app}.*", reporter="destination"}}[5m]))',
+                            app_start,
+                            app_step,
+                            ("destination_workload",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} Istio P95 耗时 (ms)",
+                            f'histogram_quantile(0.95, sum by (le, destination_app) (rate(istio_request_duration_milliseconds_bucket{{destination_app="{safe_app}", reporter="destination"}}[5m])))',
+                            app_start,
+                            app_step,
+                            ("destination_app",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} 容器 CPU 使用率 (%)",
+                            f'sum by (container) (rate(container_cpu_usage_seconds_total{{container="{safe_app}", image!=""}}[5m])) '
+                            f'/ sum by (container) (kube_pod_container_resource_limits{{container="{safe_app}", resource="cpu"}}) * 100',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} 容器内存使用率 (%)",
+                            f'sum by (container) (container_memory_working_set_bytes{{container="{safe_app}", image!=""}}) '
+                            f'/ sum by (container) (kube_pod_container_resource_limits{{container="{safe_app}", resource="memory"}}) * 100',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} CPU Throttle 限流占比 (>1%)",
+                            f'(sum by (container) (rate(container_cpu_cfs_throttled_periods_total{{container="{safe_app}"}}[5m])) '
+                            f'/ sum by (container) (rate(container_cpu_cfs_periods_total{{container="{safe_app}"}}[5m])) * 100) > 1',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} 容器重启增量 (15m)",
+                            f'sum by (container) (increase(kube_pod_container_status_restarts_total{{container="{safe_app}"}}[15m])) > 0',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} JVM 堆内存使用率 (%)",
+                            f'sum by (container) (jvm_memory_used_bytes{{area="heap", container="{safe_app}"}}) '
+                            f'/ sum by (container) (jvm_memory_max_bytes{{area="heap", container="{safe_app}"}}) * 100',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} HikariCP 活跃连接数",
+                            f'max by (container, pool) (hikaricp_connections_active{{container="{safe_app}"}})',
+                            app_start,
+                            app_step,
+                            ("container", "pool"),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} HikariCP 获取连接超时 (5m)",
+                            f'sum by (container, pool) (increase(hikaricp_connections_timeout_total{{container="{safe_app}"}}[5m])) > 0',
+                            app_start,
+                            app_step,
+                            ("container", "pool"),
+                        ),
+                        (
+                            PROMETHEUS_DATASOURCE_UID,
+                            f"{safe_app} Tomcat 繁忙线程数",
+                            f'max by (container) (tomcat_threads_busy_threads{{container="{safe_app}"}})',
+                            app_start,
+                            app_step,
+                            ("container",),
+                        ),
+                    ]
+                )
+                if is_error_or_latency:
+                    queries.extend(
+                        [
+                            (
+                                PROMETHEUS_DATASOURCE_UID,
+                                f"{safe_app} 链路报错接口/异常 Top5",
+                                f'topk(5, sum by (span_name, exception_type, url_full_path) (rate(traces_span_metrics_events_total{{service_name="{safe_app}", status_code="STATUS_CODE_ERROR", span_kind="SPAN_KIND_SERVER"}}[5m])) > 0)',
+                                app_start,
+                                app_step,
+                                ("span_name", "exception_type", "url_full_path"),
+                            ),
+                            (
+                                PROMETHEUS_DATASOURCE_UID,
+                                f"{safe_app} 三方 Feign 失败 Top5",
+                                f'topk(5, sum by (type, errorCode) (increase(feign_client_response_code_total{{container="{safe_app}", success!="true"}}[5m])) > 0)',
+                                app_start,
+                                app_step,
+                                ("type", "errorCode"),
+                            ),
+                        ]
+                    )
+                if is_xxl:
+                    queries.extend(
+                        [
+                            (
+                                PROMETHEUS_DATASOURCE_UID,
+                                f"{safe_app} XXL-JOB 执行失败 (15m)",
+                                f'sum by (app, code) (increase(app_xxl_job_execution_duration_milliseconds_count{{app="{safe_app}", code!="200"}}[15m])) > 0',
+                                app_start,
+                                app_step,
+                                ("app", "code"),
+                            ),
+                            (
+                                PROMETHEUS_DATASOURCE_UID,
+                                f"{safe_app} XXL-JOB 调度失败 (15m)",
+                                f'sum by (app, code) (increase(app_xxl_job_trigger_count_total{{app="{safe_app}", code!="200"}}[15m])) > 0',
+                                app_start,
+                                app_step,
+                                ("app", "code"),
+                            ),
+                        ]
+                    )
+
+            def _exec_query(item: tuple[str, str, str, int, int, tuple[str, ...]]) -> tuple[str, list[str]]:
+                ds_uid, title, expr, start_sec, step, label_keys = item
+                base = f"{g_url}/api/datasources/proxy/uid/{ds_uid}/api/v1"
+                series = self._prom_request(
+                    client,
+                    base,
+                    "query_range",
+                    {"query": expr, "start": start_sec, "end": end_sec, "step": step},
+                )
+                return title, self._summarize_range_series(series, label_keys)
+
+            if owns_client and len(queries) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
+                    results = list(pool.map(_exec_query, queries))
+            else:
+                results = [_exec_query(q) for q in queries]
+
+            for title, summary in results:
+                if summary:
+                    lines.append(f"- **{title}**:")
+                    lines.extend(summary)
+        finally:
+            if owns_client:
+                client.close()
+        return lines
+
+    def _tls_query(self, topic_id: str, query: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        payload = json.dumps(
+            {
+                "TopicId": topic_id,
+                "Query": query,
+                "StartTime": start_ms,
+                "EndTime": end_ms,
+            },
+            ensure_ascii=False,
+        )
+        rc, out, _ = self._run_cmd(
+            [
+                self.ve_binary,
+                "volclog",
+                "--profile",
+                DEFAULT_VE_PROFILE,
+                "tool",
+                "exec",
+                "log.search",
+                "--input",
+                payload,
+            ]
+        )
+        if rc != 0:
+            return []
+        body = _parse_json_envelope(out)
+        if not isinstance(body, dict) or body.get("error"):
+            return []
+        analysis = (body.get("data") or {}).get("AnalysisResult")
+        rows = analysis.get("Data") if isinstance(analysis, dict) else None
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def _collect_tls(
+        self,
+        matched_apps: list[dict[str, Any]],
+        local_repos: dict[str, str],
+        alert_dt: datetime,
+        recovered_dt: datetime | None,
+        now_dt: datetime,
+    ) -> list[str]:
+        candidates = _candidate_tls_topics(matched_apps, local_repos)
+        if not candidates:
+            return []
+        topic_filter = " OR ".join(f'topic: "{t}"' for t in candidates)
+        win_start = alert_dt - timedelta(minutes=15)
+        win_end = min(now_dt, (recovered_dt or alert_dt) + timedelta(minutes=15))
+        if win_end <= win_start:
+            win_end = win_start + timedelta(minutes=30)
+        recent_start = now_dt - timedelta(minutes=30)
+
+        w_s, w_e = int(win_start.timestamp() * 1000), int(win_end.timestamp() * 1000)
+        r_s, r_e = int(recent_start.timestamp() * 1000), int(now_dt.timestamp() * 1000)
+
+        count_sql = f"({topic_filter}) | select topic, count(*) as cnt group by topic order by cnt desc limit 10"
+        access_sql = (
+            f"({topic_filter}) | select topic, count(*) as total, "
+            "count_if(httpCode >= 500) as err5xx group by topic order by total desc limit 10"
+        )
+        snippet_sql = (
+            f"({topic_filter}) | select topic, substr(__content__, 1, 220) as snippet, "
+            "count(*) as cnt group by topic, snippet order by cnt desc limit 5"
+        )
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_err_win = pool.submit(self._tls_query, TLS_ERROR_TOPIC_ID, count_sql, w_s, w_e)
+            f_warn_win = pool.submit(self._tls_query, TLS_WARN_TOPIC_ID, count_sql, w_s, w_e)
+            f_err_now = pool.submit(self._tls_query, TLS_ERROR_TOPIC_ID, count_sql, r_s, r_e)
+            f_warn_now = pool.submit(self._tls_query, TLS_WARN_TOPIC_ID, count_sql, r_s, r_e)
+            f_acc_win = pool.submit(self._tls_query, TLS_ACCESS_TOPIC_ID, access_sql, w_s, w_e)
+
+            err_win = f_err_win.result()
+            warn_win = f_warn_win.result()
+            err_now = f_err_now.result()
+            warn_now = f_warn_now.result()
+            acc_win = f_acc_win.result()
+
+        lines = [
+            f"- 预采 TLS `topic` 候选: `{', '.join(candidates)}`",
+            f"- 告警窗口 ({win_start.strftime('%m-%d %H:%M')}~{win_end.strftime('%m-%d %H:%M')}): "
+            f"error={_format_tls_counts(err_win)} | warn={_format_tls_counts(warn_win)} | "
+            f"access={_format_tls_access(acc_win)}",
+            f"- 近 30 分钟 ({recent_start.strftime('%H:%M')}~{now_dt.strftime('%H:%M')}): "
+            f"error={_format_tls_counts(err_now)} | warn={_format_tls_counts(warn_now)}",
+        ]
+
+        # Fetch top error/warn snippets only when non-zero in the alert window.
+        snippet_tasks: list[tuple[str, str]] = []
+        if err_win:
+            snippet_tasks.append(("error", TLS_ERROR_TOPIC_ID))
+        if warn_win:
+            snippet_tasks.append(("warn", TLS_WARN_TOPIC_ID))
+        if snippet_tasks:
+            with ThreadPoolExecutor(max_workers=len(snippet_tasks)) as pool:
+                futs = [(lbl, pool.submit(self._tls_query, tid, snippet_sql, w_s, w_e)) for lbl, tid in snippet_tasks]
+                for lbl, fut in futs:
+                    rows = fut.result()
+                    for row in rows[:3]:
+                        snippet = _sanitize_error_line(str(row.get("snippet") or ""), 200)
+                        if snippet:
+                            lines.append(f"  - [{lbl}样本] `{row.get('topic')}` ×{row.get('cnt')}: `{snippet}`")
+        return lines
+
+    def _collect_git_logs(self, local_repos: dict[str, str]) -> list[str]:
+        lines: list[str] = []
+        for app, repo_path in list(local_repos.items())[:2]:
+            rc, out, _ = self._run_cmd(
+                ["git", "-C", repo_path, "log", "-n", "6", "--date=short", "--format=%h %ad %an %s"]
+            )
+            if rc == 0 and out.strip():
+                commits = [line.strip() for line in out.strip().splitlines()[:6]]
+                lines.append(f"- `{app}` 本地仓库最近提交 (`{repo_path}`):")
+                lines.extend(f"  - `{c}`" for c in commits)
+        return lines
+
+    def collect(
+        self,
+        alert: AlertCard,
+        matched_apps: list[dict[str, Any]],
+        local_repos: dict[str, str],
+    ) -> tuple[str, float]:
+        started = time.monotonic()
+        now_dt = datetime.now(TIMEZONE)
+        alert_dt = _parse_cst_datetime(alert.alert_time) or _parse_cst_datetime(alert.create_time) or now_dt
+        recovered_dt: datetime | None = None
+        for entry in reversed(alert.timeline):
+            if "恢复" in entry:
+                recovered_dt = _parse_cst_datetime(entry)
+                if recovered_dt is not None:
+                    break
+
+        matched_names = [str(m.get("name") or "").strip() for m in matched_apps if m.get("name")]
+        primary_apps = matched_names[:2]
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            cockpit_futs = [pool.submit(self._collect_cockpit_app, app) for app in primary_apps]
+            prom_fut = pool.submit(self._collect_prometheus, alert, matched_names, alert_dt, now_dt)
+            tls_fut = pool.submit(self._collect_tls, matched_apps, local_repos, alert_dt, recovered_dt, now_dt)
+            git_fut = pool.submit(self._collect_git_logs, local_repos)
+
+            cockpit_lines: list[str] = []
+            for fut in cockpit_futs:
+                cockpit_lines.extend(fut.result())
+            prom_lines = prom_fut.result()
+            tls_lines = tls_fut.result()
+            git_lines = git_fut.result()
+
+        elapsed = round(time.monotonic() - started, 2)
+        sections: list[str] = []
+        if cockpit_lines:
+            sections.extend(["**Cockpit 线上实例与发布快照：**", *cockpit_lines, ""])
+        if prom_lines:
+            sections.extend(["**Prometheus 关键指标趋势快照：**", *prom_lines, ""])
+        if tls_lines:
+            sections.extend(["**TLS 生产日志聚合快照（`pro-jd-sh-service`）：**", *tls_lines, ""])
+        if git_lines:
+            sections.extend(["**本地源码近期提交：**", *git_lines, ""])
+        return "\n".join(sections).strip(), elapsed
+
+
+def _format_tls_counts(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "0"
+    return ", ".join(f"{r.get('topic')}={r.get('cnt')}" for r in rows[:5])
+
+
+def _format_tls_access(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "0"
+    return ", ".join(f"{r.get('topic')}={r.get('total')}(5xx={r.get('err5xx')})" for r in rows[:5])
+
+
 def build_diagnosis_prompt(
     alert: AlertCard,
     matched_apps: list[dict[str, Any]],
     local_repos: dict[str, str],
     preflight_statuses: list[ToolStatus] | None = None,
+    fast_context_markdown: str | None = None,
 ) -> str:
     """Build a read-only production SRE diagnosis prompt for `agy --print`."""
     apps_lines = [
@@ -1167,14 +2076,21 @@ def build_diagnosis_prompt(
         preflight_parts.extend(bad_lines)
         preflight_block = "\n".join(preflight_parts) + "\n"
 
+    fast_context_block = ""
+    if fast_context_markdown and fast_context_markdown.strip():
+        fast_context_block = f"""
+## 已预采的一手线上快照（由守护进程并发实时拉取，可直接引用，避免重复查询）
+{fast_context_markdown.strip()}
+"""
+
     return f"""你是资深线上 SRE 与研发排障专家。你正在为应用负责人「张磊」自动分析一条来自飞书群 `【PRO】SRE 告警` 的真实生产告警。
 
 ## 严格安全与输出边界（必须无条件遵守）
 1. **严格只读**：严禁执行任何生产变更操作（严禁发布/重启/回滚/扩缩容/切流/执行写库或 DDL/修改 Apollo 配置/修改本地源码或提交 git）。你只负责诊断并给出可执行建议。
 2. **禁止浏览器**：严禁使用 Google Chrome 或任何浏览器工具。
-3. **禁止发飞书**：严禁调用 `lark-cli` 发送消息；你的全部工作是直接返回最终 Markdown 诊断报告，外层守护进程会统一归档并推送给张磊。
+3. **禁止发飞书**：严禁调用 `lark-cli` 发送消息；你的全部工作是直接返回最终 Markdown 诊断报告，外层守护进程会统一归档到飞书知识库并推送私聊。
 4. **凭据脱敏**：输出中严禁出现任何 Token、AK/SK、密码、连接串、Cookie 或敏感环境变量值。
-5. **证据优先、不编造**：所有日志数字、指标值、异常栈、SQL 结果、代码路径与发布版本必须来自本次实查的一手证据；未查证的推断必须显式标注「推测/待核实」。
+5. **证据优先、不编造**：所有日志数字、指标值、异常栈、SQL 结果、代码路径与发布版本必须来自上方预采快照或本次补充实查的一手证据；未查证的推断必须显式标注「推测/待核实」。
 
 ## 告警卡片结构化信息
 - **告警标题**：{alert.title}
@@ -1201,28 +2117,41 @@ def build_diagnosis_prompt(
 
 **卡片时间线：**
 {timeline_text}
+{fast_context_block}
+## 固定基础设施速查表（直接复用，严禁浪费轮次做发现类查询；按当前告警所属域按需选用指标）
+- **不要再调** `grafana.list_datasources`、`grafana.search_dashboards`、`cockpit cluster list`、`cockpit ... --help` 或读取 `cockpit-crane.md`！以下固定标识已核验有效：
+  - **Grafana Prometheus 主数据源 UID**：`{PROMETHEUS_DATASOURCE_UID}`（`pro-global-VictoriaMetrics`）
+    - **应用入口 / 接口 / 链路**：`istio_requests_total`（`reporter="destination"/"source"`, `destination_app`/`destination_workload`, `response_code`）、`istio_request_duration_milliseconds_bucket`（P95）、`traces_span_metrics_events_total`（`service_name`, `span_kind="SPAN_KIND_SERVER"`, `status_code="STATUS_CODE_ERROR"`, `url_full_path`, `exception_type`, `exception_message`）、`traces_span_metrics_{{calls_total,duration_milliseconds_bucket}}`、`http_server_requests_seconds_{{count,sum,max}}`（`container`, `uri`, `status`, `exception`）
+    - **JVM / 连接池 / 线程池 / 客户端**：`jvm_memory_{{used,max}}_bytes{{area="heap"}}`、`jvm_gc_pause_seconds_{{count,sum,max}}`、`jvm_gc_overhead`、`jvm_threads_live_threads`、`hikaricp_connections_{{active,max,pending,timeout_total}}`、`hikaricp_connections_{{acquire,creation,usage}}_seconds_sum`、`tomcat_threads_{{busy_threads,config_max_threads}}`、`executor_{{active_threads,pool_max_threads,queued_tasks}}`、`lettuce_command_completion_seconds_{{count,sum,max}}`（标签 `container`, `pool`, `instance`）
+    - **三方调用 / 支付 / 熔断 / 日志 / 定时任务**：`feign_client_{{requests_failures_total,response_code_total,response_error_total,requests_seconds}}`（`container`, `type`, `target`, `method`, `errorCode`, `errorMsg`, `success`）、`pay_result_finish_seconds_count`（`payType`, `status`）、`resilience4j_circuitbreaker_{{failure_rate,calls_total}}`、`hystrix_circuit_breaker_open`、`logback_events_total`、`error_log_total` / `warn_log_total`（`group="pay"/"distribution"`）、`app_xxl_job_{{trigger_count_total,execution_duration_milliseconds_count}}`（`app`, `code`）
+    - **K8s Pod / 容器 / 节点 / 云网络**：`kube_deployment_status_replicas_{{ready,unavailable}}`、`kube_deployment_spec_replicas`、`kube_pod_container_status_{{running,ready,restarts_total,terminated_reason,last_terminated_reason,waiting_reason}}`、`container_memory_working_set_bytes` / `kube_pod_container_resource_limits`、`container_oom_events_total`、`container_cpu_usage_seconds_total`、`container_cpu_cfs_throttled_periods_total`（及 `:rate5m`）、`node_{{cpu_seconds_total,load1,memory_MemAvailable_bytes,filesystem_avail_bytes,network_receive_drop_total,network_transmit_drop_total}}`、`jdcloud_{{eip,nat,alb}}_*`
+    - **MySQL**：`database:{{cpu,memory,disk,io}}:util`、`database:disk:usage`、`database:mysql:store:{{userdata,logdata,tmpspace}}`、`database:mysql:behind:master`、`database:mysql:{{qps,tps,slowlog:total}}`、`database:mysql:connect:{{util,running,total}}`、`database:long_transaction:{{count,level2}}`、`database:innodb:lock:row:{{wait,time}}`、`database:io:await`、`database:heartbeat:active`（标签 `alias`, `host`）
+    - **OceanBase**：CPU `sum(rate(ob_sysstat{{stat_id="140013"}}[5m]))/sum(ob_sysstat{{stat_id="140005"}})/100`、`ob_clog_max_sync_delay_seconds`、`ob_memstore_{{active_bytes,freeze_trigger_bytes}}`、`ob_session_{{active_num,all_num}}`、`ob_disk_free_bytes`、`ob_compaction_{{is_error,is_suspended}}`（标签 `ob_cluster_name`, `tenant_name`, `svr_ip`）
+    - **Redis**：`redis:proxy:{{net_in,net_out,cpu_util,memory_usage}}`（**带宽告警实际指标，单位 B/s，40/48 MiB/s 阈值**）、`redis:extend:cpu_util`（`role="master"`）、`redis:cluster:{{memory_usage,conn_usage,connected_clients,instantaneous_ops_per_sec,net_io_in_per_sec,net_io_out_per_sec,evicted_keys,slowlog_times,master_in_failover,proxy_in_failover,keyspace_hit_rate}}`（标签 `alias`, `host`）
+    - **ES / MongoDB / Kafka / DTS / TiDB**：
+      - ES：`es:instance:status`、`es:node:{{fs_used_percent_0_100,jvm_heap_used_percent,search_queue,search_rejected,write_queue,write_rejected,query_latency,index_latency}}`、`es:container:cpu:util`（`alias`）
+      - MongoDB：`mongo:instance:{{cpu_percent,mem_percent,disk_percent,connection_percent,ha_flag,node_time_lag_to_primary,op_qps,globalLock_cq_total}}`（`alias`）
+      - Kafka：`kafka:normalized:{{consumer_lag,consume_messages_per_second,produce_messages_per_second,cpu_percent,disk_percent,partitions_without_leader,under_replicated_partitions}}`（`alias`, `topic`, `consumergroup`）
+      - DTS / TiDB：`dts:failure:{{delay,status}}`、`tidb:{{cpu,pv}}:util`（TiDB PD/存储容量另见数据源 `{TIDB_PROMETHEUS_DATASOURCE_UID}`：`pd_cluster_status`）
+  - **独立监控 Prometheus 数据源（MQ / 阿里云网络 / 日志指标，勿在主库空查）**：
+    - **RocketMQ / 阿里云网络 / CDN**：`{CLOUDMONITOR_DATASOURCE_UID}`（`cloudmonitor_databases`）— `AliyunRocketmq_{{ConsumerLagLatencyPerGidTopic,ThrottledSendRequestsPerInstance,ThrottledReceiveRequestsPerInstance,SendDLQMessageCountPerGidTopic}}`（`rocketmq_name="pro"`, `instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"`）、`AliyunVpceip_*`、`AliyunPhysicalconnection_*`、`AliyunCdn_BPS`
+    - **日志派生指标**：`{LOG_METRICS_DATASOURCE_UID}`（`aliyun-sls.pro-jd-sh-service.log-metrics`）— `rocketmq_gid_lack`、`rocketmq_error_counter`、`app_error_count`
+  - **Istio 网关 TLS 数据源 UID**：上海 `{ISTIO_GATEWAY_SH_UID}`、北京 `{ISTIO_GATEWAY_BJ_UID}`
+  - **生产 K8s 主集群 / 命名空间**：`{DEFAULT_PROD_CLUSTER}` / `{DEFAULT_PROD_NAMESPACE}`（次集群 `prod-hk`）
+  - **火山引擎 TLS `pro-jd-sh-service` TopicId**：
+    - `access`：`{TLS_ACCESS_TOPIC_ID}` | `info`：`{TLS_INFO_TOPIC_ID}` | `warn`：`{TLS_WARN_TOPIC_ID}` | `error`：`{TLS_ERROR_TOPIC_ID}`
+    - **字段约定**：应用列名为 **`topic`**（不是 `app`），日志正文为 **`__content__`**；查样本一律用 SQL 聚合（如 `| select topic, substr(__content__, 1, 260) as msg, count(*) as cnt group by topic, msg order by cnt desc limit 10`）避免触发大结果报错。
+  - **GitLab**：`GITLAB_HOST={DEFAULT_GITLAB_HOST} glab ...`（仅在本地仓库缺失或落后时按需查）
+  - **阿里云 DMS**（仅当预检可用且涉及库表排查时使用）：`aliyun --profile {DEFAULT_ALIYUN_PROFILE} --region {DEFAULT_ALIYUN_REGION} dms-enterprise <action> --tid {DEFAULT_ALIYUN_DMS_TID}`
 
-## 可用只读诊断工具（请按告警类型并行交叉核验）
-1. **火山引擎 TLS 生产日志**（`ve volclog --profile default tool exec log.search --input '<json>'`）：
-   - `pro-jd-sh-service` 四个常用 TopicId：
-     - `access`：`ba3aa770-1d4f-449c-85e2-b6524ee1fe2f`
-     - `info`：`7c3b7392-0b54-4258-b218-1a8c222f9221`
-     - `warn`：`edb54b65-4529-46c4-8b5d-cb03da9c84a5`
-     - `error`：`0995873f-2cd2-4aae-b5f7-353e4b227436`
-   - 围绕告警时间前后（如前 15 分钟至当前）按目标应用名查 `error`/`warn`/`access` 日志聚合、异常栈、接口路径、状态码、耗时和 `trace`。
-2. **Grafana MCP**（Prometheus 指标、Loki/TLS 网关日志等）：
-   - 查目标应用或告警指向的 MySQL / Redis / Pod 在告警窗口及最近 5 分钟的真实指标趋势，确认当前是否仍在恶化或已彻底恢复。
-3. **Cockpit / Crane CLI**（只读）：
-   - 先查 `cockpit cluster list --no-color -o json` 确认生产集群 slug，再查目标应用 workload、Pod 状态/重启次数、近期发布/构建记录（`cockpit service workload list`、`cockpit service pod list`、`cockpit deploy ...` 只读子命令）。
-4. **本地源码 & GitLab**：
-   - 如定位到具体接口、异常类、SQL 或缓存 Key，直接阅读对应本地源码（或只读 `GITLAB_HOST=code.aihuishou.com glab ...` 核对近期变更）确认调用链路与降级开关。
-5. **阿里云 DMS 只读查询**（仅当告警涉及数据库/表/锁/慢查询/空间时按需使用）：
-   - `aliyun --profile company-cli-user --region cn-hangzhou dms-enterprise <action> --tid 2359`（严格仅限带明确条件的 `SELECT` / `SHOW` / `EXPLAIN` 并控制 `LIMIT`）。
-6. **工具异常显式回报**：若在本次排查过程中遇到**任何工具不可用、认证失效、权限不足、MCP 未就绪或超时**（含 Apollo 缺少凭据等），请继续用其余可用工具完成诊断，并**必须在报告最末尾**追加一行机器可解析注释（供守护进程在飞书消息顶部高亮提醒负责人），格式严格如下（无异常则不要输出该行）：
-   `<!-- TOOL_ISSUES_JSON: [{{"tool": "工具名称", "tier": "core", "reason": "简短脱敏原因", "fix": "建议修复动作"}}] -->`
+## 高效收敛要求（严格控时）
+- 上方「已预采的一手线上快照」已拉齐当前 Pod/发布、核心 Prometheus 趋势和 TLS 计数。
+- **优先直接基于预采快照做关联归因**；仅当存在关键证据缺口（如：需要查具体报错堆栈、告警规则定义、单条慢接口路径或对应本地代码行）时，才发起 **1–2 轮并行精准补查**，随后立即输出报告，切勿发散式地重复查询已有结论的维度。
+- 若排查中发现**预检未覆盖的新工具异常**（认证失效/权限不足/MCP 异常/超时等），请在报告最末尾追加一行注释（预检已列出的工具无需重复输出，除非要补充本次告警专属影响）：
+  `<!-- TOOL_ISSUES_JSON: [{{"tool": "工具名称", "tier": "core", "reason": "简短脱敏原因", "fix": "建议修复动作"}}] -->`
 
 ## 输出格式要求（直接输出以下 5 个三级标题，不要寒暄或重复粘贴原始卡片 JSON）
-总字数控制在 2200 字以内，信息密度高、结论前置，适合在飞书快速扫读：
+总字数控制在 2200 字以内，信息密度高、结论前置：
 
 ### 1. 现象与影响评估
 - 简明量化发生了什么、持续时段与**当前最新状态**（仍在持续/已恢复及当前指标水位）、受影响接口或资源、实际业务影响范围。
@@ -1268,12 +2197,14 @@ class AgyDiagnosisRunner:
         local_repos: dict[str, str],
         *,
         preflight_statuses: list[ToolStatus] | None = None,
+        fast_context_markdown: str | None = None,
     ) -> DiagnosisResult:
         prompt = build_diagnosis_prompt(
             alert,
             matched_apps,
             local_repos,
             preflight_statuses=preflight_statuses,
+            fast_context_markdown=fast_context_markdown,
         )
         cmd = [
             self.agy_binary,
@@ -1461,6 +2392,406 @@ class LarkNotifier:
         }
 
 
+def normalize_wiki_node_token(token_or_url: str) -> str:
+    raw = (token_or_url or "").strip()
+    if not raw:
+        raise ValueError("飞书知识库父节点不能为空")
+    url_match = WIKI_URL_TOKEN_RE.search(raw)
+    token = url_match.group(1) if url_match else raw
+    if not WIKI_TOKEN_RE.fullmatch(token):
+        raise ValueError("飞书知识库节点 token 或链接格式无效")
+    return token
+
+
+def extract_alert_date_and_year(alert: AlertCard) -> tuple[str, str]:
+    for candidate in (alert.alert_time, alert.create_time):
+        match = DATE_PREFIX_RE.search(candidate or "")
+        if match:
+            occurred_date = match.group(1)
+            return occurred_date, occurred_date[:4]
+    today = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    return today, today[:4]
+
+
+def build_wiki_doc_title(alert: AlertCard, matched_apps: list[dict[str, Any]]) -> str:
+    """Format Feishu Wiki report title as `{发生日期} {服务} {具体告警内容}`."""
+    occurred_date, _year = extract_alert_date_and_year(alert)
+    names = [str(m.get("name") or "").strip() for m in matched_apps if str(m.get("name") or "").strip()]
+    if alert.service_name and alert.service_name in names:
+        names = [alert.service_name, *[n for n in names if n != alert.service_name]]
+    if not names:
+        fallback = alert.service_name or (alert.candidate_apps[0] if alert.candidate_apps else "unknown")
+        names = [fallback]
+    if len(names) <= 2:
+        service_part = ",".join(names)
+    else:
+        service_part = f"{names[0]},{names[1]}等{len(names)}个应用"
+    alert_part = re.sub(r"\s+", " ", (alert.title or "线上告警").strip())
+    title = f"{occurred_date} {service_part} {alert_part}"
+    if len(title) > 160:
+        title = title[:157].rstrip() + "..."
+    return title
+
+
+def sanitize_markdown_for_feishu_doc(markdown: str) -> str:
+    """Clean local file:// links and raw XML-like prose tags for `lark-cli docs +create --doc-format markdown`."""
+    cleaned_lines: list[str] = []
+    in_code_fence = False
+    for line in (markdown or "").replace("\r\n", "\n").splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            cleaned_lines.append(line)
+            continue
+        if in_code_fence:
+            cleaned_lines.append(line)
+            continue
+        # Convert local IDE file:// hyperlinks into inline code labels so links don't break in Feishu Web.
+        line = FILE_MD_LINK_RE.sub(r"`\1`", line)
+        # Escape raw XML-like tags only outside inline code spans (`...`).
+        parts = line.split("`")
+        for idx in range(0, len(parts), 2):
+            parts[idx] = XML_TAG_IN_MD_RE.sub(r"\<", parts[idx])
+        cleaned_lines.append("`".join(parts))
+    return "\n".join(cleaned_lines).strip()
+
+
+def render_feishu_doc_markdown(
+    alert: AlertCard,
+    matched_apps: list[dict[str, Any]],
+    diagnosis: DiagnosisResult,
+    *,
+    tool_issues: list[ToolStatus] | None = None,
+) -> str:
+    """Render structured Markdown body for Feishu Wiki Docx (title is passed via `--title`)."""
+    issues = [item for item in (tool_issues or []) if not item.ok]
+    state_label = "卡片显示已恢复（补做根因复盘）" if alert.is_recovered else "触发中"
+    matched_desc = "、".join(
+        f"`{_escape_inline(m['name'])}`" + (f"（{m['team']}）" if m.get("team") else "")
+        for m in matched_apps
+    )
+    if alert.app_source == "service_fallback":
+        matched_desc += "（由服务字段兜底匹配）"
+
+    lines = [
+        "## 告警概览",
+        "",
+        f"- **命中负责应用**：{matched_desc}",
+        f"- **负责团队**：{_escape_inline(', '.join(alert.teams) or '-')}",
+        f"- **告警等级 / 状态**：**{_escape_inline(alert.severity)}** | {state_label}",
+        f"- **触发时间**：{_escape_inline(alert.alert_time)}",
+        f"- **告警编号**：`{_escape_inline(alert.alert_code)}`",
+    ]
+    if alert.resource_type and alert.resource_target and alert.resource_type != "服务":
+        resource_bit = f"{alert.resource_type}: `{_escape_inline(alert.resource_target)}`"
+        if alert.instance_name:
+            resource_bit += f"（实例 `{_escape_inline(alert.instance_name)}`）"
+        lines.append(f"- **告警资源**：{resource_bit}")
+    elif alert.instance_name:
+        lines.append(f"- **实例名称**：`{_escape_inline(alert.instance_name)}`")
+    if alert.metric_label and alert.metric_value:
+        lines.append(f"- **告警指标**：{_escape_inline(alert.metric_label)} = `{_escape_inline(alert.metric_value)}`")
+    links: list[str] = []
+    if alert.detail_url:
+        links.append(f"[Crane 告警详情]({alert.detail_url})")
+    if alert.message_app_link:
+        links.append(f"[原告警消息]({alert.message_app_link})")
+    if links:
+        lines.append(f"- **相关链接**：{' · '.join(links)}")
+    if alert.summary:
+        lines.append(f"- **告警摘要**：{sanitize_markdown_for_feishu_doc(alert.summary)}")
+
+    if issues:
+        lines.extend(["", "## 工具不可用提醒", ""])
+        for item in issues:
+            tier_tag = "[核心]" if item.tier == "core" else "[按需]"
+            reason = _escape_inline(item.reason or "不可用")
+            fix_bit = f"｜建议：{_escape_inline(item.fix)}" if item.fix else ""
+            lines.append(f"- **{tier_tag} {_escape_inline(item.tool)}**：{reason}{fix_bit}")
+
+    lines.extend(["", "## 诊断分析", ""])
+    if diagnosis.ok and diagnosis.markdown.strip():
+        lines.append(sanitize_markdown_for_feishu_doc(diagnosis.markdown))
+    else:
+        primary_app = matched_apps[0]["name"] if matched_apps else (alert.candidate_apps[0] if alert.candidate_apps else "-")
+        lines.extend(
+            [
+                "### 自动深度诊断降级提醒",
+                f"- **原因**：{_escape_inline(diagnosis.error or '自动分析未返回有效结果')}",
+                "- **建议立即人工核查**：",
+                "  1. 打开 Crane 告警详情确认最新指标与事件；",
+                f"  2. 执行 `cockpit service pod list` / `cockpit service workload list` 检查 `{_escape_inline(primary_app)}` 实例状态与近期发布；",
+                f"  3. 用 `ve volclog --profile default` 查询 `{_escape_inline(primary_app)}` 在 `{_escape_inline(alert.alert_time)}` 前后的 `error` / `access` 日志。",
+            ]
+        )
+
+    lines.extend(["", "## 告警卡片时间线", ""])
+    if alert.timeline:
+        lines.extend(f"- {sanitize_markdown_for_feishu_doc(entry)}" for entry in alert.timeline)
+    else:
+        lines.append("- （无）")
+
+    lines.extend(
+        [
+            "",
+            "## 诊断元信息",
+            "",
+            f"- **报告生成时间**：{_now_iso()}",
+            f"- **诊断状态**：`{'ok' if diagnosis.ok else 'fallback'}`",
+            f"- **诊断耗时**：{f'{diagnosis.duration_seconds:.1f}s' if diagnosis.duration_seconds is not None else '-'}",
+            f"- **诊断会话 ID**：`{diagnosis.conversation_id or '-'}`",
+        ]
+    )
+    return "\n".join(lines).strip() + "\n"
+
+
+class FeishuWikiPublisher:
+    """Publish SRE alert diagnosis reports into a fixed Feishu Wiki root grouped by year."""
+
+    def __init__(
+        self,
+        *,
+        lark_cli_binary: str = "lark-cli",
+        parent_node_token: str = DEFAULT_WIKI_PARENT_NODE_TOKEN,
+        timeout_seconds: float = 45.0,
+    ):
+        self.lark_cli_binary = lark_cli_binary
+        self.parent_node_token = normalize_wiki_node_token(parent_node_token)
+        self.timeout_seconds = timeout_seconds
+        self._root_cache: tuple[str, str] | None = None  # (space_id, root_node_token)
+
+    def _run_lark(self, sub_args: list[str], *, stdin_text: str | None = None) -> dict[str, Any]:
+        cmd = [self.lark_cli_binary, *sub_args]
+        extra_env = {
+            "LARK_CLI_NO_PROXY_WARN": "1",
+            "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
+            "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1",
+        }
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                env=_subprocess_env([self.lark_cli_binary], extra_env),
+            )
+        except FileNotFoundError:
+            raise WikiPublishError("未找到 lark-cli 可执行文件") from None
+        except subprocess.TimeoutExpired:
+            raise WikiPublishError("飞书知识库操作超时") from None
+        except OSError:
+            raise WikiPublishError("执行 lark-cli 飞书知识库命令失败") from None
+
+        payload = _parse_json_envelope(proc.stdout) or _parse_json_envelope(proc.stderr)
+        if proc.returncode != 0 or not isinstance(payload, dict) or payload.get("ok") is not True:
+            err = payload.get("error") if isinstance(payload, dict) else None
+            detail = ""
+            if isinstance(err, dict):
+                detail = " / ".join(str(err.get(k)) for k in ("type", "code", "message") if err.get(k))
+            if not detail:
+                safe = _sanitize_error_line(f"{proc.stderr}\n{proc.stdout}")
+                detail = f"exit={proc.returncode}" + (f": {safe}" if safe else "")
+            raise WikiPublishError(f"飞书知识库操作失败（{detail}）")
+        return payload
+
+    def resolve_root(self) -> tuple[str, str]:
+        if self._root_cache is not None:
+            return self._root_cache
+        payload = self._run_lark(
+            [
+                "wiki",
+                "+node-get",
+                "--node-token",
+                self.parent_node_token,
+                "--as",
+                "user",
+                "--format",
+                "json",
+            ]
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise WikiPublishError("无法解析飞书知识库父节点信息")
+        space_id = str(data.get("space_id") or "").strip()
+        node_token = str(data.get("node_token") or self.parent_node_token).strip()
+        if not space_id or not node_token:
+            raise WikiPublishError("飞书知识库父节点缺少 space_id 或 node_token")
+        self._root_cache = (space_id, node_token)
+        return self._root_cache
+
+    def ensure_year_node(self, year: str, *, dry_run: bool = False) -> tuple[str | None, bool]:
+        space_id, root_token = self.resolve_root()
+        listed = self._run_lark(
+            [
+                "wiki",
+                "+node-list",
+                "--space-id",
+                space_id,
+                "--parent-node-token",
+                root_token,
+                "--as",
+                "user",
+                "--page-all",
+                "--page-limit",
+                "10",
+                "--format",
+                "json",
+            ]
+        )
+        data = listed.get("data") if isinstance(listed.get("data"), dict) else {}
+        nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
+        accepted_titles = {year, f"{year}年"}
+        matched_exact: str | None = None
+        matched_alias: str | None = None
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            title = str(node.get("title") or "").strip()
+            token = str(node.get("node_token") or "").strip()
+            if not token:
+                continue
+            if title == year:
+                matched_exact = token
+                break
+            if title in accepted_titles and matched_alias is None:
+                matched_alias = token
+        if matched_exact or matched_alias:
+            return matched_exact or matched_alias, False
+
+        create_args = [
+            "wiki",
+            "+node-create",
+            "--as",
+            "user",
+            "--space-id",
+            space_id,
+            "--parent-node-token",
+            root_token,
+            "--obj-type",
+            "docx",
+            "--title",
+            year,
+            "--format",
+            "json",
+        ]
+        if dry_run:
+            create_args.append("--dry-run")
+            self._run_lark(create_args)
+            return None, True
+
+        created = self._run_lark(create_args)
+        cdata = created.get("data") if isinstance(created.get("data"), dict) else {}
+        node_obj = cdata.get("node") if isinstance(cdata.get("node"), dict) else cdata
+        new_token = str(node_obj.get("node_token") or "").strip()
+        if not new_token:
+            raise WikiPublishError(f"创建年份节点 {year} 成功但未返回 node_token")
+        return new_token, True
+
+    def _resolve_wiki_url(self, document_id: str | None, fallback_url: str | None) -> tuple[str | None, str | None]:
+        if not document_id:
+            return fallback_url, None
+        try:
+            payload = self._run_lark(
+                [
+                    "wiki",
+                    "+node-get",
+                    "--node-token",
+                    document_id,
+                    "--as",
+                    "user",
+                    "--format",
+                    "json",
+                ]
+            )
+        except WikiPublishError:
+            return fallback_url, None
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        node_token = str(data.get("node_token") or "").strip() or None
+        if not node_token:
+            return fallback_url, None
+        host = urlparse(fallback_url or DEFAULT_WIKI_PARENT_URL).netloc or "atrenew.feishu.cn"
+        return f"https://{host}/wiki/{node_token}", node_token
+
+    def publish_report(
+        self,
+        alert: AlertCard,
+        matched_apps: list[dict[str, Any]],
+        diagnosis: DiagnosisResult,
+        *,
+        tool_issues: list[ToolStatus] | None = None,
+        dry_run: bool = False,
+    ) -> WikiDocResult:
+        _occurred_date, year = extract_alert_date_and_year(alert)
+        title = build_wiki_doc_title(alert, matched_apps)
+        body = render_feishu_doc_markdown(
+            alert,
+            matched_apps,
+            diagnosis,
+            tool_issues=tool_issues,
+        )
+        try:
+            year_node_token, year_created = self.ensure_year_node(year, dry_run=dry_run)
+            target_parent = year_node_token or self.parent_node_token
+            create_cmd = [
+                "docs",
+                "+create",
+                "--as",
+                "user",
+                "--doc-format",
+                "markdown",
+                "--title",
+                title,
+                "--parent-token",
+                target_parent,
+                "--content",
+                "-",
+                "--format",
+                "json",
+            ]
+            if dry_run:
+                create_cmd.append("--dry-run")
+            payload = self._run_lark(create_cmd, stdin_text=body)
+        except WikiPublishError as exc:
+            return WikiDocResult(
+                ok=False,
+                title=title,
+                year=year,
+                dry_run=dry_run,
+                error=str(exc),
+            )
+
+        if dry_run:
+            return WikiDocResult(
+                ok=True,
+                title=title,
+                year=year,
+                year_node_token=year_node_token,
+                year_created=year_created,
+                dry_run=True,
+            )
+
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        doc = data.get("document") if isinstance(data.get("document"), dict) else {}
+        document_id = str(doc.get("document_id") or "").strip() or None
+        raw_url = str(doc.get("url") or "").strip() or None
+        raw_warnings = data.get("warnings")
+        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+        final_url, node_token = self._resolve_wiki_url(document_id, raw_url)
+        return WikiDocResult(
+            ok=True,
+            title=title,
+            year=year,
+            url=final_url or raw_url,
+            document_id=document_id,
+            node_token=node_token,
+            year_node_token=year_node_token,
+            year_created=year_created,
+            dry_run=False,
+            warnings=warnings,
+        )
+
+
 def make_idempotency_key(alert: AlertCard, *, salt: str = "") -> str:
     seed = f"{alert.message_id}\n{alert.alert_code}\n{salt}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
@@ -1485,18 +2816,134 @@ def _render_tool_issues_lines(tool_issues: list[ToolStatus]) -> list[str]:
     return lines
 
 
+def _split_markdown_sections(markdown: str) -> list[tuple[str, str]]:
+    """Split diagnosis markdown into (heading, body) pairs while ignoring fenced code blocks."""
+    sections: list[tuple[str, str]] = []
+    current_heading = ""
+    buf: list[str] = []
+    in_code_fence = False
+    for raw_line in (markdown or "").replace("\r\n", "\n").splitlines():
+        stripped = raw_line.lstrip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            buf.append(raw_line)
+            continue
+        if not in_code_fence:
+            heading_match = re.match(r"^#{2,4}\s+(.+?)\s*$", stripped)
+            if heading_match:
+                if current_heading or any(line.strip() for line in buf):
+                    sections.append((current_heading, "\n".join(buf).strip()))
+                current_heading = heading_match.group(1).strip()
+                buf = []
+                continue
+        buf.append(raw_line)
+    if current_heading or any(line.strip() for line in buf):
+        sections.append((current_heading, "\n".join(buf).strip()))
+    return sections
+
+
+def _trim_sentence(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    for sep in ("。", "；", "\n", ";", ". "):
+        idx = clipped.rfind(sep)
+        if idx >= int(limit * 0.5):
+            return clipped[: idx + (1 if sep in {"。", "；"} else 0)].rstrip() + "…"
+    return clipped.rstrip() + "…"
+
+
+def _condense_section(body: str, *, max_items: int = 2, max_chars: int = 420) -> str:
+    """Condense a diagnosis markdown section into concise top-level bullets for Feishu DM."""
+    cleaned = FILE_MD_LINK_RE.sub(r"`\1`", (body or "").strip())
+    if not cleaned:
+        return ""
+    # Drop fenced code blocks from the brief DM summary (full diagrams live in the Feishu Wiki doc).
+    lines_no_code: list[str] = []
+    in_code_fence = False
+    for line in cleaned.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if not in_code_fence:
+            lines_no_code.append(line)
+
+    top_items: list[str] = []
+    for raw_line in lines_no_code:
+        stripped = raw_line.strip()
+        if not stripped or stripped == "---":
+            continue
+        is_indented = len(raw_line) - len(raw_line.lstrip(" ")) >= 2
+        if is_indented and top_items:
+            # Skip verbose sub-bullets when we already have top-level summary items.
+            continue
+        if stripped.endswith(("：", ":")):
+            # Skip lead-in header bullets whose content lives in indented sub-bullets.
+            continue
+        if stripped.startswith(("- ", "* ")):
+            item_text = stripped
+        elif re.match(r"^\d+\.\s+", stripped):
+            item_text = "- " + re.sub(r"^\d+\.\s+", "", stripped)
+        else:
+            item_text = f"- {stripped}"
+        top_items.append(item_text)
+        if len(top_items) >= max_items:
+            break
+
+    if not top_items:
+        return _trim_sentence(cleaned, max_chars)
+
+    selected: list[str] = []
+    total = 0
+    for item in top_items:
+        if selected and any(tag in item for tag in ("待核实项", "待进一步核实")):
+            continue
+        remaining = max_chars - total
+        if len(item) > remaining:
+            if selected:
+                break
+            selected.append(_trim_sentence(item, max(remaining, 140)))
+            break
+        selected.append(item)
+        total += len(item) + 1
+    return "\n".join(selected)
+
+
+def extract_dm_brief_sections(
+    markdown: str,
+    *,
+    include_mitigation: bool = False,
+) -> dict[str, str]:
+    """Extract concise Phenomenon & Root Cause (and optional Mitigation) sections for Feishu DM."""
+    sections = _split_markdown_sections(markdown)
+    result: dict[str, str] = {}
+    for heading, body in sections:
+        if not body:
+            continue
+        if "phenomenon" not in result and ("现象" in heading or "影响" in heading):
+            result["phenomenon"] = _condense_section(body, max_items=2, max_chars=420)
+        elif "root_cause" not in result and ("根因" in heading or "原因" in heading):
+            result["root_cause"] = _condense_section(body, max_items=2, max_chars=420)
+        elif include_mitigation and "mitigation" not in result and ("止血" in heading or "处置" in heading):
+            result["mitigation"] = _condense_section(body, max_items=2, max_chars=420)
+    if not result and (markdown or "").strip():
+        result["fallback_excerpt"] = _condense_section(markdown, max_items=3, max_chars=600)
+    return result
+
+
 def render_feishu_markdown(
     alert: AlertCard,
     matched_apps: list[dict[str, Any]],
     diagnosis: DiagnosisResult,
     *,
     tool_issues: list[ToolStatus] | None = None,
+    wiki_doc: WikiDocResult | None = None,
     archive_path: Path | None = None,
 ) -> str:
     issues = [item for item in (tool_issues or []) if not item.ok]
     sev_upper = alert.severity.upper()
     icon = "🚨" if sev_upper in {"FATAL", "CRITICAL", "P0", "P1"} else "⚠️"
-    state_label = "卡片显示已恢复（补做根因复盘）" if alert.is_recovered else "触发中"
+    state_label = "已恢复（复盘）" if alert.is_recovered else "触发中"
     dup_label = " · 重复告警" if alert.is_duplicate_tag else ""
     tool_warn_badge = f" · ⚠️ {len(issues)} 项工具不可用" if issues else ""
     matched_desc = "、".join(
@@ -1504,33 +2951,36 @@ def render_feishu_markdown(
         for m in matched_apps
     )
     if alert.app_source == "service_fallback":
-        matched_desc += "（由服务字段兜底匹配）"
+        matched_desc += "（服务字段兜底）"
+
+    has_live_wiki_url = bool(wiki_doc is not None and wiki_doc.ok and wiki_doc.url)
+    meta_parts = [
+        f"**{_escape_inline(alert.severity)}**{dup_label}",
+        state_label,
+        _escape_inline(alert.alert_time),
+    ]
+    if alert.instance_name:
+        meta_parts.append(f"实例 `{_escape_inline(alert.instance_name)}`")
+    elif alert.resource_type and alert.resource_target and alert.resource_type != "服务":
+        meta_parts.append(f"{alert.resource_type} `{_escape_inline(alert.resource_target)}`")
 
     links: list[str] = []
     if alert.detail_url:
-        links.append(f"[Crane 告警详情]({alert.detail_url})")
+        links.append(f"[Crane 详情]({alert.detail_url})")
     if alert.message_app_link:
         links.append(f"[原告警消息]({alert.message_app_link})")
-    link_suffix = f" | {' · '.join(links)}" if links else ""
 
     lines = [
-        f"{icon} **【SRE 告警自动分析】{_escape_inline(alert.title)}**",
-        f"- **命中负责应用**：{matched_desc}",
-        f"- **等级 / 状态**：**{_escape_inline(alert.severity)}**{dup_label} | {state_label}{tool_warn_badge}",
-        f"- **触发时间**：{_escape_inline(alert.alert_time)}",
-        f"- **告警编号**：`{_escape_inline(alert.alert_code)}`{link_suffix}",
+        f"{icon} **【SRE 告警简报】{_escape_inline(alert.title)}**",
+        f"- **应用**：{matched_desc}{tool_warn_badge}",
+        f"- **概览**：{' · '.join(meta_parts)}" + (f" | {' · '.join(links)}" if links else ""),
     ]
-    if alert.resource_type and alert.resource_target and alert.resource_type != "服务":
-        resource_bit = f"{alert.resource_type}: `{_escape_inline(alert.resource_target)}`"
-        if alert.instance_name:
-            resource_bit += f"（实例 `{_escape_inline(alert.instance_name)}`）"
-        lines.append(f"- **告警资源**：{resource_bit}")
-    elif alert.instance_name:
-        lines.append(f"- **实例名称**：`{_escape_inline(alert.instance_name)}`")
-    if alert.metric_label and alert.metric_value:
-        lines.append(f"- **告警指标**：{_escape_inline(alert.metric_label)} = `{_escape_inline(alert.metric_value)}`")
-    if alert.summary:
-        lines.append(f"- **告警摘要**：{_escape_inline(alert.summary)}")
+    if has_live_wiki_url and wiki_doc is not None and wiki_doc.url:
+        lines.append(
+            f"- **完整报告**：📄 [{_escape_inline(wiki_doc.title)}]({wiki_doc.url})（点击查看链路 / 止血方案 / 证据）"
+        )
+    elif wiki_doc is not None and wiki_doc.ok and wiki_doc.dry_run:
+        lines.append(f"- **完整报告（试跑预览）**：`{wiki_doc.year}/{_escape_inline(wiki_doc.title)}`")
 
     if issues:
         lines.append("")
@@ -1541,25 +2991,35 @@ def render_feishu_markdown(
     lines.append("")
 
     if diagnosis.ok and diagnosis.markdown.strip():
-        lines.append(diagnosis.markdown.strip())
+        brief = extract_dm_brief_sections(
+            diagnosis.markdown,
+            include_mitigation=not has_live_wiki_url,
+        )
+        if brief.get("phenomenon"):
+            lines.extend(["**现象**", brief["phenomenon"], ""])
+        if brief.get("root_cause"):
+            lines.extend(["**根因**", brief["root_cause"], ""])
+        if brief.get("mitigation"):
+            lines.extend(["**现阶段最快止血方案**（未生成飞书文档，已附简版）", brief["mitigation"], ""])
+        if brief.get("fallback_excerpt"):
+            lines.extend(["**诊断摘要**", brief["fallback_excerpt"], ""])
+        if has_live_wiki_url and wiki_doc is not None and wiki_doc.url:
+            lines.append(f"👉 异常链路、最快止血方案与完整证据请查看：[打开飞书诊断文档]({wiki_doc.url})")
     else:
         primary_app = matched_apps[0]["name"] if matched_apps else (alert.candidate_apps[0] if alert.candidate_apps else "-")
         lines.extend(
             [
-                "### 自动深度诊断降级提醒",
+                "**自动深度诊断降级提醒**",
                 f"- **原因**：{_escape_inline(diagnosis.error or '自动分析未返回有效结果')}",
-                "- **建议立即人工核查**：",
-                "  1. 打开 Crane 告警详情确认最新指标与事件；",
-                f"  2. 执行 `cockpit service pod list` / `cockpit service workload list` 检查 `{_escape_inline(primary_app)}` 实例状态与近期发布；",
-                f"  3. 用 `ve volclog --profile default` 查询 `{_escape_inline(primary_app)}` 在 `{_escape_inline(alert.alert_time)}` 前后的 `error` / `access` 日志。",
+                f"- **建议核查**：打开 Crane 详情，排查 `{_escape_inline(primary_app)}` 实例状态（`cockpit`）与 `{_escape_inline(alert.alert_time)}` 前后 TLS `error`/`access` 日志。",
             ]
         )
 
     footer_bits: list[str] = []
     if diagnosis.duration_seconds is not None:
-        footer_bits.append(f"诊断耗时 {diagnosis.duration_seconds:.1f}s")
+        footer_bits.append(f"耗时 {diagnosis.duration_seconds:.1f}s")
     if diagnosis.conversation_id:
-        footer_bits.append(f"诊断会话 `{diagnosis.conversation_id}`")
+        footer_bits.append(f"会话 `{diagnosis.conversation_id}`")
     if archive_path is not None:
         try:
             rel = archive_path.relative_to(ROOT)
@@ -1571,7 +3031,7 @@ def render_feishu_markdown(
 
     rendered = "\n".join(lines).strip()
     if len(rendered) > MAX_FEISHU_MARKDOWN_CHARS:
-        suffix = "\n\n（消息超出飞书长度上限已截断，完整报告请查看本地归档文件）"
+        suffix = "\n\n（消息超出飞书长度上限已截断，完整报告请查看飞书诊断文档或本地归档）"
         rendered = rendered[: MAX_FEISHU_MARKDOWN_CHARS - len(suffix)] + suffix
     return rendered
 
@@ -1583,8 +3043,17 @@ def render_archive_markdown(
     diagnosis: DiagnosisResult,
     *,
     tool_issues: list[ToolStatus] | None = None,
+    wiki_doc: WikiDocResult | None = None,
 ) -> str:
     issues = [item for item in (tool_issues or []) if not item.ok]
+    wiki_line = "-"
+    if wiki_doc is not None:
+        if wiki_doc.ok and wiki_doc.url:
+            wiki_line = f"[{wiki_doc.title}]({wiki_doc.url})（`{wiki_doc.year}`）"
+        elif wiki_doc.ok and wiki_doc.dry_run:
+            wiki_line = f"`dry_run` (`{wiki_doc.year}/{wiki_doc.title}`)"
+        else:
+            wiki_line = f"失败（{wiki_doc.error or '未知错误'}）"
     lines = [
         f"# SRE 告警自动分析：{alert.title}",
         "",
@@ -1600,6 +3069,7 @@ def render_archive_markdown(
         f"- **本地源码路径**：{json.dumps(local_repos, ensure_ascii=False)}",
         f"- **Crane 详情**：{alert.detail_url or '-'}",
         f"- **原告警链接**：{alert.message_app_link or '-'}",
+        f"- **飞书知识库文档**：{wiki_line}",
         f"- **诊断状态**：`{'ok' if diagnosis.ok else 'fallback'}`"
         + (f"（{diagnosis.error}）" if diagnosis.error else ""),
         f"- **诊断耗时 / 会话**：{diagnosis.duration_seconds}s / `{diagnosis.conversation_id or '-'}`",
@@ -1642,6 +3112,7 @@ def write_archive(
     diagnosis: DiagnosisResult,
     *,
     tool_issues: list[ToolStatus] | None = None,
+    wiki_doc: WikiDocResult | None = None,
     archive_dir: Path = ARCHIVE_DIR,
     suffix: str = "",
 ) -> tuple[Path, Path]:
@@ -1661,6 +3132,7 @@ def write_archive(
         local_repos,
         diagnosis,
         tool_issues=issues,
+        wiki_doc=wiki_doc,
     )
     json_payload = {
         "schema": "sre_alert_analysis_v1",
@@ -1669,6 +3141,7 @@ def write_archive(
         "matched_apps": matched_apps,
         "local_repos": local_repos,
         "tool_issues": [item.to_dict() for item in issues],
+        "wiki_doc": wiki_doc.to_dict() if wiki_doc is not None else None,
         "diagnosis": diagnosis.to_dict(),
     }
     _atomic_write_text(md_path, md_content, mode=0o644)
@@ -1720,6 +3193,8 @@ class SreAlertMonitor:
         diagnoser: AgyDiagnosisRunner | None,
         notifier: LarkNotifier | None,
         prober: ToolHealthProber | None = None,
+        context_collector: FastContextCollector | None = None,
+        wiki_publisher: FeishuWikiPublisher | None = None,
         state_file: Path = STATE_FILE,
         archive_dir: Path = ARCHIVE_DIR,
         rere_dir: Path = DEFAULT_RERE_DIR,
@@ -1729,6 +3204,7 @@ class SreAlertMonitor:
         max_catchup_pages: int = DEFAULT_MAX_CATCHUP_PAGES,
         dry_run: bool = False,
         no_send: bool = False,
+        no_wiki: bool = False,
         skip_diagnosis: bool = False,
         failure_alert_threshold: int = DEFAULT_CONSECUTIVE_FAILURE_ALERT_THRESHOLD,
         failure_alert_cooldown_seconds: int = DEFAULT_FAILURE_ALERT_COOLDOWN_SECONDS,
@@ -1739,6 +3215,8 @@ class SreAlertMonitor:
         self.diagnoser = diagnoser
         self.notifier = notifier
         self.prober = prober
+        self.context_collector = context_collector
+        self.wiki_publisher = wiki_publisher
         self.state_file = state_file
         self.archive_dir = archive_dir
         self.rere_dir = rere_dir
@@ -1748,6 +3226,7 @@ class SreAlertMonitor:
         self.max_catchup_pages = max_catchup_pages
         self.dry_run = dry_run
         self.no_send = no_send
+        self.no_wiki = no_wiki
         self.skip_diagnosis = skip_diagnosis
         self.failure_alert_threshold = failure_alert_threshold
         self.failure_alert_cooldown_seconds = failure_alert_cooldown_seconds
@@ -1842,8 +3321,30 @@ class SreAlertMonitor:
         )
 
         preflight_statuses: list[ToolStatus] = []
-        if self.prober is not None:
+        fast_context_md = ""
+        fast_context_seconds: float | None = None
+
+        need_probe = self.prober is not None
+        need_context = (
+            self.context_collector is not None
+            and not self.skip_diagnosis
+            and self.diagnoser is not None
+        )
+        if need_probe and need_context:
+            assert self.prober is not None and self.context_collector is not None
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_probe = pool.submit(self.prober.probe_all)
+                f_ctx = pool.submit(self.context_collector.collect, alert, matched_apps, local_repos)
+                preflight_statuses = f_probe.result()
+                fast_context_md, fast_context_seconds = f_ctx.result()
+        elif need_probe and self.prober is not None:
             preflight_statuses = self.prober.probe_all()
+        elif need_context and self.context_collector is not None:
+            fast_context_md, fast_context_seconds = self.context_collector.collect(
+                alert, matched_apps, local_repos
+            )
+
+        if preflight_statuses:
             preflight_bad = [s for s in preflight_statuses if not s.ok]
             if preflight_bad:
                 _log(
@@ -1852,6 +3353,14 @@ class SreAlertMonitor:
                     alert_code=alert.alert_code,
                     issues=[{"tool": s.tool, "tier": s.tier, "reason": s.reason} for s in preflight_bad],
                 )
+        if fast_context_seconds is not None:
+            _log(
+                "fast_context_collected",
+                message_id=alert.message_id,
+                alert_code=alert.alert_code,
+                duration_seconds=fast_context_seconds,
+                chars=len(fast_context_md),
+            )
 
         if self.skip_diagnosis or self.diagnoser is None:
             diagnosis = DiagnosisResult(
@@ -1861,12 +3370,17 @@ class SreAlertMonitor:
                 error="已跳过自动深度诊断（--skip-diagnosis）",
                 engine="skipped",
             )
-        elif preflight_statuses:
+        elif preflight_statuses or fast_context_md:
+            analyze_kwargs: dict[str, Any] = {}
+            if preflight_statuses:
+                analyze_kwargs["preflight_statuses"] = preflight_statuses
+            if fast_context_md:
+                analyze_kwargs["fast_context_markdown"] = fast_context_md
             diagnosis = self.diagnoser.analyze(
                 alert,
                 matched_apps,
                 local_repos,
-                preflight_statuses=preflight_statuses,
+                **analyze_kwargs,
             )
         else:
             diagnosis = self.diagnoser.analyze(alert, matched_apps, local_repos)
@@ -1901,6 +3415,48 @@ class SreAlertMonitor:
             diagnosis.runtime_tool_issues,
         )
 
+        wiki_doc: WikiDocResult | None = None
+        if not self.no_wiki and self.wiki_publisher is not None:
+            wiki_doc = self.wiki_publisher.publish_report(
+                alert,
+                matched_apps,
+                diagnosis,
+                tool_issues=tool_issues,
+                dry_run=self.dry_run,
+            )
+            if wiki_doc.ok:
+                _log(
+                    "wiki_doc_published",
+                    message_id=alert.message_id,
+                    alert_code=alert.alert_code,
+                    year=wiki_doc.year,
+                    year_created=wiki_doc.year_created,
+                    title=wiki_doc.title,
+                    url=wiki_doc.url,
+                    dry_run=wiki_doc.dry_run,
+                )
+            else:
+                _log(
+                    "wiki_doc_publish_failed",
+                    message_id=alert.message_id,
+                    alert_code=alert.alert_code,
+                    title=wiki_doc.title,
+                    error=wiki_doc.error,
+                )
+                tool_issues = merge_tool_issues(
+                    tool_issues,
+                    [
+                        ToolStatus(
+                            tool="飞书知识库文档 (lark-cli wiki/docs)",
+                            ok=False,
+                            tier="core",
+                            reason=wiki_doc.error or "创建飞书知识库文档失败",
+                            fix="检查 lark-cli user 登录态（lark-cli auth status）与目标知识库编辑权限",
+                            source="runtime",
+                        )
+                    ],
+                )
+
         suffix = f"{archive_suffix}-preview" if self.dry_run else archive_suffix
         md_path, json_path = write_archive(
             alert,
@@ -1908,6 +3464,7 @@ class SreAlertMonitor:
             local_repos,
             diagnosis,
             tool_issues=tool_issues,
+            wiki_doc=wiki_doc,
             archive_dir=self.archive_dir,
             suffix=suffix,
         )
@@ -1916,6 +3473,7 @@ class SreAlertMonitor:
             matched_apps,
             diagnosis,
             tool_issues=tool_issues,
+            wiki_doc=wiki_doc,
             archive_path=md_path,
         )
 
@@ -1928,6 +3486,7 @@ class SreAlertMonitor:
             "diagnosis_ok": diagnosis.ok,
             "diagnosis_error": diagnosis.error,
             "tool_issues": [item.to_dict() for item in tool_issues],
+            "wiki_doc": wiki_doc.to_dict() if wiki_doc is not None else None,
             "conversation_id": diagnosis.conversation_id,
             "duration_seconds": diagnosis.duration_seconds,
             "archive_md": str(md_path),
@@ -2201,6 +3760,8 @@ class SreAlertMonitor:
                 "matched_apps": outcome["matched_apps"],
                 "diagnosis_ok": outcome["diagnosis_ok"],
                 "tool_issues_count": len(outcome.get("tool_issues") or []),
+                "wiki_doc_url": (outcome.get("wiki_doc") or {}).get("url"),
+                "wiki_doc_title": (outcome.get("wiki_doc") or {}).get("title"),
                 "delivery_status": outcome["delivery_status"],
                 "archive_md": outcome["archive_md"],
             }
@@ -2318,6 +3879,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--chat-id", default=DEFAULT_CHAT_ID, help="监听的飞书群 chat_id")
     parser.add_argument("--recipient", default=DEFAULT_RECIPIENT_OPEN_ID, help="飞书私聊收件人 open_id")
+    parser.add_argument("--wiki-parent", default=DEFAULT_WIKI_PARENT_URL, help="归档报告的飞书知识库父节点 URL 或 node_token")
+    parser.add_argument("--no-wiki", action="store_true", help="跳过生成飞书知识库文档")
     parser.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL_SECONDS, help="轮询间隔（秒）")
     parser.add_argument("--owned-apps-ttl", type=int, default=DEFAULT_OWNED_APPS_TTL_SECONDS, help="cockpit 应用缓存有效期（秒）")
     parser.add_argument("--diagnosis-timeout", type=int, default=DEFAULT_DIAGNOSIS_TIMEOUT_SECONDS, help="单次 agy 深度诊断超时（秒）")
@@ -2394,12 +3957,20 @@ def main(argv: list[str] | None = None) -> int:
     rere_path = Path(args.rere_dir).expanduser()
     mcp_config_path = Path(args.mcp_config).expanduser()
 
+    try:
+        wiki_parent_token = None if args.no_wiki else normalize_wiki_node_token(args.wiki_parent)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
     prober = ToolHealthProber(
         cockpit_binary=cockpit_bin,
         ve_binary=ve_bin,
         aliyun_binary=aliyun_bin,
         glab_binary=glab_bin,
         agy_binary=agy_bin,
+        lark_cli_binary=lark_bin,
+        wiki_parent_node_token=wiki_parent_token,
         rere_dir=rere_path,
         mcp_config_path=mcp_config_path,
     )
@@ -2424,6 +3995,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.no_send
             else LarkNotifier(lark_cli_binary=lark_bin, recipient_open_id=args.recipient)
         )
+        wiki_publisher = (
+            None
+            if args.no_wiki or not wiki_parent_token
+            else FeishuWikiPublisher(lark_cli_binary=lark_bin, parent_node_token=wiki_parent_token)
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
@@ -2443,15 +4019,23 @@ def main(argv: list[str] | None = None) -> int:
             extra_bins=[ve_bin, cockpit_bin, lark_bin, aliyun_bin, glab_bin],
         )
     )
+    context_collector = FastContextCollector(
+        cockpit_binary=cockpit_bin,
+        ve_binary=ve_bin,
+        mcp_config_path=mcp_config_path,
+    )
     monitor = SreAlertMonitor(
         reader=reader,
         ownership=ownership,
         diagnoser=diagnoser,
         notifier=notifier,
         prober=prober,
+        context_collector=context_collector,
+        wiki_publisher=wiki_publisher,
         rere_dir=rere_path,
         dry_run=args.dry_run,
         no_send=args.no_send,
+        no_wiki=args.no_wiki,
         skip_diagnosis=args.skip_diagnosis,
     )
 
