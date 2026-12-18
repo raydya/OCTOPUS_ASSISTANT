@@ -1,6 +1,6 @@
 # Octopus Assistant
 
-Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书只读工作台，并附带本机独立的定时运维脚本（平台服务清单更新、每日 ARTEX 渗透巡检）。
+Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书只读工作台，并附带本机独立的运维监听与定时脚本（平台服务清单更新、每日 ARTEX 渗透巡检、`【PRO】SRE 告警` 常驻监听与自动根因分析）。
 
 工作台仅提供个人会话与审批的只读同步和查阅，**不包含**即时状态卡片提醒、超时电话加急、DMS 卡片审查或后台自动审批功能，不会自动向本人或他人发消息、拨打电话或提交审批。
 
@@ -116,6 +116,29 @@ docker compose stop
 .venv/bin/python scripts/artex_monitor_schedule.py install
 .venv/bin/python scripts/artex_monitor_schedule.py status
 .venv/bin/python scripts/artex_monitor_schedule.py stop
+```
+
+## 【PRO】SRE 告警监听与自动根因分析
+
+本机常驻 LaunchAgent `com.octopus.assistant.sre-alert-monitor` 持续监听飞书群 `【PRO】SRE 告警`（`oc_f1b0face2a3826cec0af304c95f9bd8b`），自动识别本人负责应用的真实告警卡片并执行只读根因与止血分析：
+
+- **增量监听与过滤**：每 30 秒使用本机 `lark-cli` 的用户身份增量拉取新消息（无需将机器人拉入 SRE 群；首次启动以当前最新消息为水位线，不回溯历史告警）。自动忽略普通聊天消息、其他机器人回复及 `Fatal告警反馈提醒` 等非告警卡片，仅处理 `技术工程平台` 发出的真实告警卡片。
+- **归属校验**：提取卡片中的 `相关应用`（为空时兜底 `服务` 字段），结合 `cockpit app list`（带本地缓存与定时刷新）判断是否命中本人作为 `Maintainers` 负责的应用；命中后不论等级、也不论是否已自动恢复，均按告警编号与消息 ID 去重后触发分析。
+- **只读深度诊断与工具异常提醒**：触发分析前先并行执行轻量只读探针（`cockpit`、`ve volclog`、Grafana、`agy`、`aliyun` DMS、`glab`、`~/Projects/rere`），再拉起只读无头 `agy --print` 联动上述工具产出 **现象与影响评估、异常链路、根因分析、现阶段最快止血方案、关键核验证据**。若预检或诊断中途出现任何工具不可用、认证失效、权限不足或超时（含 `cockpit` 不可用导致归属校验受阻），均会在飞书私聊顶部高亮展示 `【工具不可用提醒】` 及修复建议，或发送独立的受阻提醒。
+- **推送与归档**：结果仅通过 `OCTOPUS_ASSISTANT` 机器人私聊发送给本人（不往 SRE 告警群回复），完整报告按日归档至 `tmp/sre-alerts/YYYY-MM-DD/*.{md,json}`；运行水位线、去重记录、应用缓存和守护日志保存在 `.data/sre-alert-monitor/`。
+
+```bash
+# 检查所有只读诊断工具当前是否可用（cockpit/TLS/Grafana/agy/aliyun/glab/本地源码）
+.venv/bin/python scripts/sre_alert_monitor.py --check-tools
+# 回放群内最新一条命中本人负责应用的告警做试跑预览（不发飞书、不改水位线）
+.venv/bin/python scripts/sre_alert_monitor.py --replay-latest-owned --dry-run --print-message
+# 回放指定 message_id 告警卡片
+.venv/bin/python scripts/sre_alert_monitor.py --replay-message-id om_xxx --dry-run --print-message
+# 安装、查看状态、重启或停用常驻监听 LaunchAgent
+.venv/bin/python scripts/sre_alert_schedule.py install
+.venv/bin/python scripts/sre_alert_schedule.py status
+.venv/bin/python scripts/sre_alert_schedule.py restart
+.venv/bin/python scripts/sre_alert_schedule.py stop
 ```
 
 ## 接口
