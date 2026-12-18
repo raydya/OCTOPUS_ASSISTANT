@@ -19,7 +19,7 @@ def test_healthcheck_import_does_not_load_sdk_or_background_services():
             "import sys; import app.healthcheck; "
             "assert not any(name == 'lark_oapi' or name.startswith('lark_oapi.') "
             "for name in sys.modules); "
-            "assert not {'app.worker', 'app.events', 'app.approval_review'} & sys.modules.keys()",
+            "assert not {'app.worker', 'app.events'} & sys.modules.keys()",
         ],
         capture_output=True,
         text=True,

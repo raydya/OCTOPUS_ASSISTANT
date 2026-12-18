@@ -15,9 +15,7 @@ from app.models import Base, utcnow
 
 
 @pytest.fixture
-def settings(tmp_path):
-    policy = tmp_path / "approval-policy.json"
-    policy.write_text('{"version":"test-empty","rules":[]}')
+def settings():
     return Settings(
         _env_file=None,
         database_url=os.environ.get(
@@ -28,12 +26,7 @@ def settings(tmp_path):
         feishu_app_id="cli_test",
         feishu_app_secret="test-app-secret",
         sync_page_limit=1,
-        reminders_only=False,
         app_base_url="http://localhost:8000",
-        approval_policy_path=str(policy),
-        approval_model_enabled=False,
-        attention_enabled=False,
-        dms_details_enabled=False,
     )
 
 

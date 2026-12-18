@@ -17,27 +17,20 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.approval_review import _eligibility_errors, policy_summary, review_view
-from app.attention import AttentionService, attention_view
 from app.config import Settings
 from app.db import DatabaseNotReady, check_database, make_database, wait_for_database
 from app.device_auth import DeviceAuthService
-from app.dms_review import attention_review
 from app.errors import AppError
 from app.feishu import FeishuClient
-from app.model_review import ModelReviewService, business_snapshot
 from app.models import (
     Account,
     ApprovalInstance,
-    ApprovalReview,
     ApprovalTask,
     BrowserSession,
     Chat,
     DeviceAuthorization,
     EventInbox,
     Message,
-    MessageAttention,
-    StatusNotification,
     SyncJob,
     SyncRun,
     SyncState,
@@ -45,11 +38,11 @@ from app.models import (
     utcnow,
 )
 from app.security import COOKIE_NAME, Security
-from app.status_notifications import notification_view
 from app.sync import SyncService, instance_view
 
 STATIC = Path(__file__).parent / "static"
 Topic = Literal["1", "2", "17", "18"]
+ACTIVE_WORKERS = ("events", "sync", "subscriptions")
 
 
 class LoginBody(BaseModel):
@@ -61,13 +54,6 @@ class SyncBody(BaseModel):
     restart: bool = False
 
 
-class ApprovalFeedbackBody(BaseModel):
-    assessment_id: str = Field(min_length=1, max_length=36)
-    snapshot_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    action: Literal["answer", "approve", "hold"]
-    text: str = Field(default="", max_length=8000)
-
-
 def create_app(settings=None, *, transport=None):
     settings = settings or Settings()
     engine, sessions = make_database(settings)
@@ -75,8 +61,6 @@ def create_app(settings=None, *, transport=None):
     feishu = FeishuClient(settings, security, sessions, transport=transport)
     sync = SyncService(settings, sessions, feishu)
     device_auth = DeviceAuthService(sessions, security, feishu)
-    model_review = ModelReviewService(settings, sessions, provider=None)
-    attention = AttentionService(settings, sessions, feishu, provider=None)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -242,7 +226,6 @@ def create_app(settings=None, *, transport=None):
                 "connection_mode": "websocket",
                 "authorization_mode": "device",
                 "sync_interval_seconds": settings.sync_interval_seconds,
-                "reminders_only": settings.reminders_only,
                 "workers": [
                     {
                         "name": w.name,
@@ -252,65 +235,17 @@ def create_app(settings=None, *, transport=None):
                         "details": w.details,
                         # Subscription registration is durable, not a periodic heartbeat.
                         "stale": (
-                            w.name in {"events", "status_notifications"}
+                            w.name == "events"
                             and (utcnow() - w.heartbeat_at).total_seconds() > 60
-                        ) or (
-                            w.name in {"approval_model", "approval_review", "attention"}
-                            and (utcnow() - w.heartbeat_at).total_seconds()
-                            > settings.approval_model_timeout_seconds + 120
-                        ) or (
-                            w.name == "mentions"
-                            and (utcnow() - w.heartbeat_at).total_seconds()
-                            > max(60, settings.sync_interval_seconds) + 120
                         ),
                     }
-                    for w in db.scalars(select(WorkerState))
+                    for w in db.scalars(
+                        select(WorkerState).where(WorkerState.name.in_(ACTIVE_WORKERS))
+                    )
                 ],
                 "event_count": count(EventInbox),
                 "queued_syncs": count(SyncJob),
-                "status_notifications": {
-                    "enabled": settings.status_notifications_enabled,
-                    "sent": count(StatusNotification, StatusNotification.status == "sent", StatusNotification.owner_open_id == (account.open_id if account else "")),
-                    "pending": count(StatusNotification, StatusNotification.status.in_(["queued", "blocked_permission"]), StatusNotification.owner_open_id == (account.open_id if account else "")),
-                    "unknown": count(StatusNotification, StatusNotification.status.in_(["unknown", "blocked_unknown"]), StatusNotification.owner_open_id == (account.open_id if account else "")),
-                    "failed": count(StatusNotification, StatusNotification.status == "failed", StatusNotification.owner_open_id == (account.open_id if account else "")),
-                },
-                "approval_automation": {
-                    "enabled": settings.approval_automation_enabled,
-                    **policy_summary(settings),
-                    "write_scope_granted": bool(
-                        account and "approval:task:write" in account.scope.split()
-                    ),
-                    "needs_review": db.scalar(
-                        select(func.count()).select_from(ApprovalReview).join(
-                            ApprovalTask, ApprovalTask.task_id == ApprovalReview.task_id
-                        ).where(
-                            ApprovalReview.decision == "needs_review",
-                            ApprovalTask.visible, ApprovalTask.topic == "1",
-                        )
-                    ),
-                    "model": {
-                        "enabled": settings.approval_model_enabled,
-                        "model": settings.approval_model,
-                        "reasoning_effort": settings.approval_model_reasoning_effort,
-                    },
-                },
                 "requested_scopes": settings.feishu_scopes.split(),
-                "attention": {
-                    "enabled": settings.attention_enabled,
-                    "timeout_seconds": settings.attention_timeout_seconds,
-                    "call_cooldown_seconds": settings.attention_call_cooldown_seconds,
-                    "quiet_hours": False,
-                    "approval_intervention_enabled": settings.attention_enabled,
-                    "dms_card_supported": attention.dms.configured,
-                    "dms_details_enabled": settings.dms_details_enabled,
-                    "model": settings.approval_model,
-                    "reasoning_effort": settings.approval_model_reasoning_effort,
-                    "buzz_supported": False,
-                    "required_bot_scopes": [
-                        "im:message:send_as_bot", "im:message.urgent:phone",
-                    ],
-                },
                 "account": {
                     "name": account.name,
                     "open_id": account.open_id,
@@ -427,61 +362,9 @@ def create_app(settings=None, *, transport=None):
                     "status": t.status,
                     "initiator_name": t.initiator_name,
                     "summaries": t.raw.get("summaries", []),
-                    "review": review_view(db.get(ApprovalReview, t.task_id)),
                     "synced_at": t.synced_at,
                 },
             )
-
-    @app.get("/api/approval-reviews", dependencies=[Depends(authenticated)])
-    def approval_reviews(
-        limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)
-    ):
-        with sessions() as db:
-            rows = list(
-                db.scalars(
-                    select(ApprovalReview)
-                    .order_by(ApprovalReview.reviewed_at.desc(), ApprovalReview.task_id)
-                    .offset(offset)
-                    .limit(limit + 1)
-                )
-            )
-            return page(rows, limit, review_view)
-
-    @app.get("/api/approval-reviews/{task_id}", dependencies=[Depends(authenticated)])
-    def approval_review(task_id: str):
-        with sessions() as db:
-            return {"data": review_view(db.get(ApprovalReview, task_id))}
-
-    @app.post("/api/approval-reviews/{task_id}/respond", dependencies=[Depends(mutation)])
-    def approval_respond(task_id: str, body: ApprovalFeedbackBody):
-        if not settings.approval_automation_enabled or not settings.approval_model_enabled:
-            raise AppError("approval_model_disabled", "模型审批已暂停，不能提交新的处理指示。", 409)
-        with sessions() as db:
-            review = db.get(ApprovalReview, task_id)
-            account = db.get(Account, 1)
-            if not review or not account or review.owner_open_id != account.open_id:
-                raise AppError("approval_feedback_stale", "该审批记录不可用。", 409)
-            instance_code, owner = review.instance_code, account.open_id
-        # A response grants authority only to a fresh, exact business snapshot.
-        listing = feishu.tasks("1", None)
-        rows = listing.get("tasks") if isinstance(listing, dict) else None
-        matches = [
-            task for task in rows
-            if isinstance(task, dict) and task.get("task_id") == task_id
-        ] if isinstance(rows, list) else []
-        detail = feishu.instance(instance_code)
-        if (
-            len(matches) != 1 or not isinstance(detail, dict)
-            or _eligibility_errors(matches[0], detail, task_id, instance_code, owner)
-        ):
-            raise AppError(
-                "approval_feedback_stale", "最新待办或处理资格已变化，请刷新后查看。", 409
-            )
-        return {"data": model_review.respond(
-            task_id, body.assessment_id, body.snapshot_hash,
-            body.action, text=body.text,
-            current_snapshot=business_snapshot(matches[0], detail, owner),
-        )}
 
     @app.get("/api/approvals/{instance_code}", dependencies=[Depends(authenticated)])
     def instance(instance_code: str):
@@ -509,51 +392,16 @@ def create_app(settings=None, *, transport=None):
                 ]
             }
 
-    @app.get("/api/status-notifications", dependencies=[Depends(authenticated)])
-    def status_notifications(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
-        with sessions() as db:
-            owner = db.get(Account, 1)
-            if not owner:
-                return {"items": [], "has_more": False}
-            rows = db.scalars(select(StatusNotification).where(
-                StatusNotification.owner_open_id == owner.open_id,
-            ).order_by(StatusNotification.created_at.desc(), StatusNotification.id).offset(offset).limit(limit + 1)).all()
-            return page(rows, limit, notification_view)
-
-    @app.get("/api/attention", dependencies=[Depends(authenticated)])
-    def attention_records(
-        limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
-    ):
-        with sessions() as db:
-            rows = list(db.scalars(
-                select(MessageAttention)
-                .order_by(MessageAttention.updated_at.desc(), MessageAttention.message_id)
-                .offset(offset).limit(limit + 1)
-            ))
-            return page(rows, limit, lambda row: {
-                **attention_view(row), "dms_review": attention_review(db, settings, row),
-            })
-
-    @app.post("/api/attention/{message_id}/ack", dependencies=[Depends(mutation)])
-    def attention_ack(message_id: str):
-        return {"data": attention.acknowledge(message_id)}
-
     @app.post("/api/sync/chats", dependencies=[Depends(mutation)])
     def sync_chats(body: SyncBody):
-        if settings.reminders_only:
-            raise AppError("message_sync_disabled", "普通与历史消息同步已停用，仅读取提醒所需信息。", 403)
         return sync.run("chats", restart=body.restart)
 
     @app.post("/api/sync/messages/{chat_id}", dependencies=[Depends(mutation)])
     def sync_messages(chat_id: str, body: SyncBody):
-        if settings.reminders_only:
-            raise AppError("message_sync_disabled", "普通与历史消息同步已停用，仅读取提醒所需信息。", 403)
         return sync.run(f"messages:{chat_id}", days=body.days, restart=body.restart)
 
     @app.post("/api/sync/threads/{thread_id}", dependencies=[Depends(mutation)])
     def sync_thread(thread_id: str, body: SyncBody):
-        if settings.reminders_only:
-            raise AppError("message_sync_disabled", "普通与历史消息同步已停用，仅读取提醒所需信息。", 403)
         return sync.run(f"thread:{thread_id}", restart=body.restart)
 
     @app.post("/api/sync/approvals/{topic}", dependencies=[Depends(mutation)])

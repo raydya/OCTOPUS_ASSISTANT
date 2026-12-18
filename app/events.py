@@ -3,19 +3,16 @@
 import json
 from datetime import timedelta
 
-from sqlalchemy import case, delete, func, literal, or_, select
+from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.errors import AppError
 from app.models import (
     Account,
-    ApprovalReview,
     ApprovalTask,
     Chat,
     EventInbox,
     Message,
-    StatusNoticeSource,
-    StatusNotification,
     SyncJob,
     WorkerState,
     utcnow,
@@ -112,82 +109,7 @@ class BackgroundSync:
         self.next_snapshot = utcnow()
         self.next_subscription = utcnow()
 
-    @property
-    def reminders_only(self):
-        return getattr(self.settings, "reminders_only", True)
-
-    @property
-    def dms_configured(self):
-        return bool(self.settings.dms_sender_app_id and self.settings.dms_chat_id)
-
-    def reminder_instance_codes(self):
-        """Read active tasks, uncertain submissions, and notified tasks awaiting closure."""
-        owner = select(Account.open_id).where(Account.id == 1).scalar_subquery()
-        pending = select(ApprovalTask.instance_code).where(
-            ApprovalTask.topic == "1", ApprovalTask.visible, ApprovalTask.status == "1",
-            ApprovalTask.raw["user_id"].as_string() == owner,
-            # External workflows have no native detail endpoint. Their personal
-            # handled-result lookup is needed only after a notified task leaves
-            # pending, through the narrowly scoped completion branch below.
-            func.coalesce(ApprovalTask.raw["instance_external_id"].as_string(), "") == "",
-            func.coalesce(ApprovalTask.raw["task_external_id"].as_string(), "") == "",
-        )
-        submitted = select(ApprovalReview.instance_code).where(
-            ApprovalReview.owner_open_id == owner,
-            ApprovalReview.submitted_at.is_not(None),
-            ApprovalReview.confirmed_at.is_(None),
-            ApprovalReview.execution_status.in_(["submitting", "unknown", "approved"]),
-            select(ApprovalTask.task_id).where(
-                ApprovalTask.task_id == ApprovalReview.task_id,
-                ApprovalTask.instance_code == ApprovalReview.instance_code,
-            ).exists(),
-        )
-        # Leaving the pending list is not a completion result. Finish reading
-        # only the user's already-delivered cards while they remain updatable;
-        # this never scans the historical approval lists or legacy text notices.
-        recent_card = select(StatusNotification.id).where(
-            StatusNotification.source_key == StatusNoticeSource.key,
-            StatusNotification.owner_open_id == owner,
-            StatusNotification.message_id == StatusNoticeSource.card_message_id,
-            StatusNotification.delivery_action == "create",
-            StatusNotification.status == "sent",
-            StatusNotification.sent_at > utcnow() - timedelta(days=14),
-            StatusNotification.sent_at <= utcnow(),
-        ).exists()
-        completion = select(ApprovalTask.instance_code).join(
-            StatusNoticeSource, StatusNoticeSource.source_id == ApprovalTask.task_id,
-        ).where(
-            ApprovalTask.topic == "1",
-            or_(ApprovalTask.visible.is_(False), ApprovalTask.status != "1"),
-            ApprovalTask.raw["user_id"].as_string() == owner,
-            ApprovalTask.raw["task_id"].as_string() == ApprovalTask.task_id,
-            ApprovalTask.raw["instance_code"].as_string() == ApprovalTask.instance_code,
-            StatusNoticeSource.owner_open_id == owner,
-            StatusNoticeSource.source_type == "approval",
-            StatusNoticeSource.card_create_state == "ready",
-            StatusNoticeSource.card_message_id.is_not(None),
-            StatusNoticeSource.payload["phase"].as_string() == "responded",
-            recent_card,
-        )
-        return pending.union(submitted, completion)
-
-    def reminder_job_filter(self):
-        instances = self.reminder_instance_codes().subquery()
-        resources = ["approvals:1", *(["dms_cards"] if self.dms_configured else [])]
-        return or_(
-            SyncJob.resource.in_(resources),
-            SyncJob.resource.in_(select(literal("instance:") + instances.c.instance_code)),
-        )
-
-    def cancel_disallowed_jobs(self):
-        if self.reminders_only:
-            with self.sessions.begin() as db:
-                # Retain all cached messages and approvals; only cancel work
-                # that is outside the owner's reminder-only collection scope.
-                db.execute(delete(SyncJob).where(~self.reminder_job_filter()))
-
     def tick(self):
-        self.cancel_disallowed_jobs()
         with self.sessions() as db:
             if not db.get(Account, 1):
                 worker_status(self.sessions, "sync", "waiting_authorization")
@@ -209,27 +131,21 @@ class BackgroundSync:
         self.run_one_job()
 
     def schedule_snapshot(self):
-        self.cancel_disallowed_jobs()
         with self.sessions.begin() as db:
-            if self.reminders_only:
-                enqueue(db, "approvals:1")
-                if self.dms_configured:
-                    enqueue(db, "dms_cards")
-                for code in db.scalars(self.reminder_instance_codes()):
-                    enqueue(db, f"instance:{code}")
-            else:
-                enqueue(db, "chats")
-                for topic in ("1", "2", "17", "18"):
-                    enqueue(db, f"approvals:{topic}")
-                for chat_id in db.scalars(select(Chat.chat_id).where(Chat.visible)):
-                    enqueue(db, f"messages:{chat_id}")
-                for thread_id in db.scalars(
-                    select(Message.thread_id)
-                    .join(Chat, Message.chat_id == Chat.chat_id)
-                    .where(Chat.visible, Message.thread_id.is_not(None))
-                    .distinct()
-                ):
-                    enqueue(db, f"thread:{thread_id}")
+            # Drop any legacy reminder-only resources left over in sync_jobs.
+            db.execute(delete(SyncJob).where(SyncJob.resource == "dms_cards"))
+            enqueue(db, "chats")
+            for topic in ("1", "2", "17", "18"):
+                enqueue(db, f"approvals:{topic}")
+            for chat_id in db.scalars(select(Chat.chat_id).where(Chat.visible)):
+                enqueue(db, f"messages:{chat_id}")
+            for thread_id in db.scalars(
+                select(Message.thread_id)
+                .join(Chat, Message.chat_id == Chat.chat_id)
+                .where(Chat.visible, Message.thread_id.is_not(None))
+                .distinct()
+            ):
+                enqueue(db, f"thread:{thread_id}")
             # Retain only event IDs and resource hints, never event message bodies.
             db.execute(
                 delete(EventInbox).where(EventInbox.processed_at < utcnow() - timedelta(days=7))
@@ -246,42 +162,25 @@ class BackgroundSync:
             )
             for event in events:
                 chat_id = event.hints.get("chat_id")
-                if self.reminders_only:
-                    # Bot-visible ordinary chats are not a reason to collect
-                    # conversations. Only the configured DBA source is relevant.
-                    if chat_id and self.dms_configured and chat_id == self.settings.dms_chat_id:
-                        enqueue(db, "dms_cards", changed=True)
-                    event.hints = {
-                        key: value for key, value in event.hints.items()
-                        if key not in {"chat_lookup_pending", "chat_lookup_retried"}
-                    }
-                elif chat_id:
+                if chat_id:
                     chat = db.get(Chat, chat_id)
                     # Bot-visible chats may not belong to this user. Never copy their content.
                     if chat and chat.visible:
                         enqueue(db, f"messages:{chat_id}", changed=True)
                     else:
-                        # The current list cursor may predate this chat. Retain a bounded
-                        # lookup hint after acknowledging the event, without importing it.
                         event.hints = {**event.hints, "chat_lookup_pending": True}
                     enqueue(db, "chats", changed=True)
                 if event.event_type.startswith("approval."):
-                    for topic in (("1",) if self.reminders_only else ("1", "2", "17", "18")):
+                    for topic in ("1", "2", "17", "18"):
                         enqueue(db, f"approvals:{topic}", changed=True)
                     code = event.hints.get("instance_code")
-                    known = (
-                        code in set(db.scalars(self.reminder_instance_codes()))
-                        if code and self.reminders_only else bool(code and db.scalar(
-                            select(ApprovalTask).where(ApprovalTask.instance_code == code).limit(1)
-                        ))
-                    )
-                    if known:
+                    if code and db.scalar(
+                        select(ApprovalTask).where(ApprovalTask.instance_code == code).limit(1)
+                    ):
                         enqueue(db, f"instance:{code}", changed=True)
                 event.processed_at = utcnow()
 
     def finish_chat_lookups(self, db):
-        if self.reminders_only:
-            return False
         retry = False
         for event in db.scalars(
             select(EventInbox).where(
@@ -297,8 +196,6 @@ class BackgroundSync:
                 enqueue(db, f"messages:{chat_id}", changed=True)
                 hints.pop("chat_lookup_pending")
             elif not hints.get("chat_lookup_retried"):
-                # One fresh pass after the old cursor finishes catches newly created
-                # chats. Bot-only/inaccessible chats cannot cause an endless rescan.
                 hints["chat_lookup_retried"] = True
                 retry = True
             else:
@@ -307,7 +204,6 @@ class BackgroundSync:
         return retry
 
     def run_one_job(self):
-        self.cancel_disallowed_jobs()
         recent_message = (
             select(EventInbox.event_id)
             .where(
@@ -327,12 +223,6 @@ class BackgroundSync:
             .exists()
         )
         priority = case(
-            (SyncJob.resource == "dms_cards", 0),
-            (
-                SyncJob.resource == f"messages:{getattr(self.settings, 'dms_chat_id', '')}"
-                if getattr(self.settings, "dms_sender_app_id", "") else False,
-                0,
-            ),
             (
                 SyncJob.resource.in_(
                     ["chats", "approvals:1", "approvals:2", "approvals:17", "approvals:18"]
@@ -348,7 +238,7 @@ class BackgroundSync:
                 select(SyncJob)
                 .where(
                     SyncJob.next_attempt_at <= utcnow(),
-                    self.reminder_job_filter() if self.reminders_only else True,
+                    SyncJob.resource != "dms_cards",
                 )
                 .order_by(priority, SyncJob.next_attempt_at, SyncJob.resource)
                 .limit(1)
@@ -382,12 +272,12 @@ class BackgroundSync:
                 current.attempts, current.error_code = 0, None
             else:
                 db.delete(current)
-            if job.resource == "chats" and not self.reminders_only:
+            if job.resource == "chats":
                 for chat_id in db.scalars(select(Chat.chat_id).where(Chat.visible)):
                     enqueue(db, f"messages:{chat_id}")
             if job.resource.startswith("approvals:"):
                 topic = job.resource.split(":")[1]
-                codes = self.reminder_instance_codes() if self.reminders_only else (
+                codes = (
                     select(ApprovalTask.instance_code)
                     .where(ApprovalTask.visible, ApprovalTask.topic == topic)
                     .distinct()

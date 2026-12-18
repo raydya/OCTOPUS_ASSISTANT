@@ -1,4 +1,3 @@
-from typing import Literal
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -19,32 +18,13 @@ class Settings(BaseSettings):
     feishu_allowed_open_id: str = ""
     feishu_scopes: str = (
         "offline_access contact:user.base:readonly im:chat:read im:message:readonly "
-        "im:message.p2p_msg:get_as_user im:message.group_msg:get_as_user search:message "
-        "approval:task:read approval:instance:read approval:task:write"
+        "im:message.p2p_msg:get_as_user im:message.group_msg:get_as_user "
+        "approval:task:read approval:instance:read"
     )
     sync_page_limit: int = Field(default=5, ge=1, le=20)
     http_timeout_seconds: float = Field(default=15, ge=1, le=60)
     session_hours: int = Field(default=24, ge=1, le=168)
     sync_interval_seconds: int = Field(default=60, ge=30, le=3600)
-    reminders_only: bool = True
-    approval_automation_enabled: bool = True
-    approval_policy_path: str = "approval-policy.json"
-    approval_model_enabled: bool = True
-    approval_model: Literal["gemini-4-neon-high"] = "gemini-4-neon-high"
-    approval_model_reasoning_effort: Literal["high"] = "high"
-    approval_model_url: str = "http://host.docker.internal:8181"
-    approval_model_token_file: str = ".data/model-token"
-    approval_model_timeout_seconds: float = Field(default=300, ge=30, le=600)
-    attention_enabled: bool = True
-    status_notifications_enabled: bool = True
-    attention_timeout_seconds: int = Field(default=900, ge=60, le=86400)
-    attention_call_cooldown_seconds: int = Field(default=1800, ge=300, le=86400)
-    dms_sender_app_id: str = ""
-    dms_chat_id: str = ""
-    dms_details_enabled: bool = True
-    dms_details_url: str = "http://host.docker.internal:8182"
-    dms_details_token_file: str = ".data/dms-token"
-    dms_details_timeout_seconds: float = Field(default=60, ge=1, le=120)
 
     @model_validator(mode="after")
     def validate_settings(self):
