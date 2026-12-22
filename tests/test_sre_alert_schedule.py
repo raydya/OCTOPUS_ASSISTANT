@@ -186,6 +186,7 @@ def test_make_definition_preserves_symlinks_and_daemon_settings(daemon_task):
     assert definition["KeepAlive"] is True
     assert definition["ThrottleInterval"] == 15
     assert definition["EnvironmentVariables"]["https_proxy"] == "http://127.0.0.1:7890"
+    assert ".aihuishou.com" in definition["EnvironmentVariables"]["no_proxy"]
     assert str(lark_bin.absolute().parent) in definition["EnvironmentVariables"]["PATH"]
     assert str(lark_bin.absolute()) in definition["ProgramArguments"]
     assert str(cockpit_bin.absolute()) in definition["ProgramArguments"]

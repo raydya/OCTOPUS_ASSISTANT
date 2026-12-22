@@ -55,6 +55,9 @@ ISTIO_GATEWAY_BJ_UID = "afz77qtgxm48wb"
 DEFAULT_ROCKETMQ_INSTANCE_ID = "MQ_INST_1750351075052908_E13FCQxx"
 DEFAULT_PROD_CLUSTER = "prod-jd-cloud"
 DEFAULT_PROD_NAMESPACE = "java-service"
+INTRANET_NO_PROXY_HOSTS = ("localhost", "127.0.0.1", ".aihuishou.com")
+PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+CRANE_ALERT_ID_RE = re.compile(r"/alert/(\d+)")
 
 RUNTIME_DIR = ROOT / ".data" / "sre-alert-monitor"
 STATE_FILE = RUNTIME_DIR / "state.json"
@@ -124,6 +127,11 @@ class PollError(MonitorError):
 
 class OwnershipError(MonitorError):
     """Failed to resolve owned applications from cockpit."""
+
+    def __init__(self, message: str, *, kind: str = "other", fix: str | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.fix = fix
 
 
 class DeliveryError(MonitorError):
@@ -263,6 +271,112 @@ def _parse_json_envelope(text: str) -> Any:
     return None
 
 
+def _merge_no_proxy(existing: str | None) -> str:
+    entries: list[str] = []
+    for raw in (existing or "").split(","):
+        item = raw.strip()
+        if item and item not in entries:
+            entries.append(item)
+    for host in INTRANET_NO_PROXY_HOSTS:
+        if host not in entries:
+            entries.append(host)
+    return ",".join(entries)
+
+
+def _classify_cockpit_error(raw_text: str, *, returncode: int = 0) -> tuple[str, str, str]:
+    """Classify cockpit CLI failure text into (kind, human_reason, suggested_fix)."""
+    detail = _sanitize_error_line(raw_text, 160)
+    lower = raw_text.lower()
+    auth_markers = (
+        "401",
+        "403",
+        "unauthorized",
+        "unauthenticated",
+        "forbidden",
+        "invalid token",
+        "token expired",
+        "access_token",
+        "read config file",
+        "not logged in",
+        "authentication",
+        "permission denied",
+    )
+    network_markers = (
+        "dial tcp",
+        "proxyconnect",
+        "no such host",
+        "connection refused",
+        "i/o timeout",
+        "context deadline exceeded",
+        "client.timeout",
+        "tls handshake",
+        "network is unreachable",
+        "connection reset",
+        "no route to host",
+        "temporary failure in name resolution",
+        "lookup crane-api",
+        ": eof",
+        "unexpected eof",
+    )
+    if any(m in lower for m in auth_markers):
+        reason = f"Crane 认证或权限异常（{detail}）" if detail else "Crane 认证已失效或无权限"
+        return "auth", reason, "执行 cockpit auth <ACCESS_TOKEN> 重新认证 Crane"
+    if any(m in lower for m in network_markers):
+        reason = f"无法连接 Crane 内网接口（{detail}）" if detail else "无法连接 Crane 内网接口"
+        return "network", reason, "确认本机已接入公司内网/VPN 且网络畅通"
+    if "http 4" in lower or "http 5" in lower or "status code" in lower:
+        reason = f"Crane 接口返回异常（{detail}）" if detail else "Crane 接口返回异常"
+        return "api", reason, "稍后重试或执行 cockpit cluster list 核验 Crane 状态"
+    if returncode != 0:
+        reason = f"退出码 {returncode}" + (f"（{detail}）" if detail else "")
+        return "api", reason, "运行 cockpit cluster list 核验 Crane 连接，必要时执行 cockpit auth <ACCESS_TOKEN>"
+    if detail:
+        return (
+            "unexpected",
+            f"返回非预期内容（{detail}）",
+            "运行 cockpit cluster list 核验 Crane 连接，必要时执行 cockpit auth <ACCESS_TOKEN>",
+        )
+    return (
+        "unexpected",
+        "返回空响应",
+        "运行 cockpit cluster list 核验 Crane 连接，必要时执行 cockpit auth <ACCESS_TOKEN>",
+    )
+
+
+def _parse_cockpit_json(
+    proc: subprocess.CompletedProcess[str],
+    *,
+    expected: type = list,
+) -> tuple[Any | None, str | None, str | None, str | None]:
+    """Parse JSON from cockpit stdout while catching exit-0 plain-text/network/auth errors."""
+    parsed = _parse_json_envelope(proc.stdout)
+    if proc.returncode != 0:
+        if isinstance(parsed, dict):
+            msg = str(parsed.get("message") or parsed.get("resultMessage") or parsed.get("error") or "").strip()
+            if msg:
+                kind, reason, fix = _classify_cockpit_error(msg, returncode=proc.returncode)
+                return None, kind, reason, fix
+        kind, reason, fix = _classify_cockpit_error(f"{proc.stderr}\n{proc.stdout}", returncode=proc.returncode)
+        return None, kind, reason, fix
+
+    if isinstance(parsed, dict) and expected is list:
+        msg = str(parsed.get("message") or parsed.get("resultMessage") or parsed.get("error") or "").strip()
+        if msg:
+            kind, reason, fix = _classify_cockpit_error(msg, returncode=0)
+            return None, kind, reason, fix
+
+    if isinstance(parsed, expected):
+        if expected is dict and parsed and not any(k in parsed for k in ("id", "name", "status", "data")):
+            msg = str(parsed.get("message") or parsed.get("resultMessage") or parsed.get("error") or "").strip()
+            if msg:
+                kind, reason, fix = _classify_cockpit_error(msg, returncode=0)
+                return None, kind, reason, fix
+        return parsed, None, None, None
+
+    kind, reason, fix = _classify_cockpit_error(f"{proc.stderr}\n{proc.stdout}", returncode=proc.returncode)
+    return None, kind, reason, fix
+
+
 def _subprocess_env(
     extra_bins: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
@@ -290,6 +404,10 @@ def _subprocess_env(
             if entry and entry not in path_entries:
                 path_entries.append(entry)
     env["PATH"] = ":".join(path_entries)
+    if any((env.get(k) or "").strip() for k in PROXY_ENV_KEYS):
+        merged_no_proxy = _merge_no_proxy(env.get("no_proxy") or env.get("NO_PROXY"))
+        env["no_proxy"] = merged_no_proxy
+        env["NO_PROXY"] = merged_no_proxy
     if extra_env:
         env.update(extra_env)
     return env
@@ -669,6 +787,8 @@ class CockpitOwnershipResolver:
         self.timeout_seconds = timeout_seconds
         self._snapshot = self._load_disk_cache()
         self.last_error: str | None = None
+        self.last_error_kind: str | None = None
+        self.last_error_fix: str | None = None
 
     @property
     def cached_count(self) -> int:
@@ -710,20 +830,19 @@ class CockpitOwnershipResolver:
                 env=_subprocess_env([self.cockpit_binary]),
             )
         except FileNotFoundError:
-            raise OwnershipError("未找到 cockpit 可执行文件") from None
+            raise OwnershipError("未找到 cockpit 可执行文件", kind="api", fix="确认 /opt/homebrew/bin/cockpit 已安装") from None
         except subprocess.TimeoutExpired:
-            raise OwnershipError("cockpit app list 查询超时") from None
+            raise OwnershipError("cockpit app list 查询超时", kind="network", fix="确认本机已接入公司内网/VPN 且网络畅通") from None
         except OSError:
-            raise OwnershipError("执行 cockpit app list 失败") from None
+            raise OwnershipError("执行 cockpit app list 失败", kind="api", fix="确认 cockpit 可执行文件权限正常") from None
 
-        parsed = _parse_json_envelope(proc.stdout)
-        if proc.returncode != 0:
-            detail = _sanitize_error_line(f"{proc.stderr}\n{proc.stdout}")
-            raise OwnershipError(f"cockpit app list 失败（exit={proc.returncode}{f': {detail}' if detail else ''}）")
-        if isinstance(parsed, dict) and "message" in parsed:
-            raise OwnershipError(f"cockpit app list 返回错误消息：{_sanitize_error_line(str(parsed.get('message')))}")
-        if not isinstance(parsed, list):
-            raise OwnershipError("cockpit app list 返回非数组 JSON，无法验证应用归属")
+        parsed, err_kind, err_reason, err_fix = _parse_cockpit_json(proc, expected=list)
+        if err_reason is not None or not isinstance(parsed, list):
+            raise OwnershipError(
+                f"cockpit app list 失败：{err_reason or '返回非数组 JSON'}",
+                kind=err_kind or "unexpected",
+                fix=err_fix,
+            )
 
         apps: dict[str, dict[str, Any]] = {}
         for item in parsed:
@@ -750,10 +869,14 @@ class CockpitOwnershipResolver:
             apps = self._fetch_from_cockpit()
         except OwnershipError as exc:
             self.last_error = str(exc)
+            self.last_error_kind = exc.kind
+            self.last_error_fix = exc.fix
             if self._snapshot.apps:
                 return self._snapshot
             raise
         self.last_error = None
+        self.last_error_kind = None
+        self.last_error_fix = None
         self._snapshot = OwnedAppsSnapshot(apps=apps, refreshed_at=now, source="cockpit")
         self._save_disk_cache(self._snapshot)
         return self._snapshot
@@ -870,7 +993,7 @@ class ToolHealthProber:
 
     def probe_cockpit(self) -> ToolStatus:
         name = "Cockpit (Crane)"
-        fix = "检查 Crane 登录态或执行 cockpit cluster list 核验登录"
+        default_fix = "确认内网/VPN 连通，并执行 cockpit cluster list 核验（认证失效时执行 cockpit auth <ACCESS_TOKEN>）"
         started = time.monotonic()
         try:
             proc = subprocess.run(
@@ -881,21 +1004,23 @@ class ToolHealthProber:
                 env=_subprocess_env([self.cockpit_binary]),
             )
         except FileNotFoundError:
-            return ToolStatus(name, False, "core", "未找到 cockpit 可执行文件", fix, duration_seconds=round(time.monotonic() - started, 2))
+            return ToolStatus(name, False, "core", "未找到 cockpit 可执行文件", default_fix, duration_seconds=round(time.monotonic() - started, 2))
         except subprocess.TimeoutExpired:
-            return ToolStatus(name, False, "core", "cockpit 查询超时", fix, duration_seconds=round(time.monotonic() - started, 2))
+            return ToolStatus(
+                name,
+                False,
+                "core",
+                "cockpit 查询超时（可能未连公司内网/VPN）",
+                "确认本机已接入公司内网/VPN 且网络畅通",
+                duration_seconds=round(time.monotonic() - started, 2),
+            )
         except OSError:
-            return ToolStatus(name, False, "core", "执行 cockpit 失败", fix, duration_seconds=round(time.monotonic() - started, 2))
+            return ToolStatus(name, False, "core", "执行 cockpit 失败", default_fix, duration_seconds=round(time.monotonic() - started, 2))
 
         dur = round(time.monotonic() - started, 2)
-        parsed = _parse_json_envelope(proc.stdout)
-        if proc.returncode != 0:
-            detail = _sanitize_error_line(f"{proc.stderr}\n{proc.stdout}")
-            return ToolStatus(name, False, "core", f"退出码 {proc.returncode}" + (f"（{detail}）" if detail else ""), fix, duration_seconds=dur)
-        if isinstance(parsed, dict) and "message" in parsed:
-            return ToolStatus(name, False, "core", _sanitize_error_line(str(parsed.get("message"))), fix, duration_seconds=dur)
-        if not isinstance(parsed, list):
-            return ToolStatus(name, False, "core", "返回非预期 JSON 结构", fix, duration_seconds=dur)
+        parsed, _err_kind, err_reason, err_fix = _parse_cockpit_json(proc, expected=list)
+        if err_reason is not None or not isinstance(parsed, list):
+            return ToolStatus(name, False, "core", err_reason or "返回非预期 JSON 结构", err_fix or default_fix, duration_seconds=dur)
         return ToolStatus(name, True, "core", duration_seconds=dur)
 
     def probe_tls(self) -> ToolStatus:
@@ -965,7 +1090,13 @@ class ToolHealthProber:
                     timeout=self.timeout_seconds,
                 )
             else:
-                with httpx.Client(timeout=httpx.Timeout(self.timeout_seconds), follow_redirects=False) as client:
+                host = (urlparse(url).hostname or "").lower()
+                bypass_proxy = host.endswith(".aihuishou.com")
+                with httpx.Client(
+                    timeout=httpx.Timeout(self.timeout_seconds),
+                    follow_redirects=False,
+                    trust_env=not bypass_proxy,
+                ) as client:
                     resp = client.get(f"{url}/api/org", headers={"Authorization": f"Bearer {token}"})
         except httpx.TimeoutException:
             return ToolStatus(name, False, "core", "Grafana 接口请求超时", fix, duration_seconds=round(time.monotonic() - started, 2))
@@ -1275,7 +1406,18 @@ def _mysql_base_alias(instance_name: str) -> str:
     return re.sub(r"(_for_bi|_ro\d*|_slave\d*|_readonly\d*)$", "", cleaned) or cleaned
 
 
-def _candidate_tls_topics(matched_apps: list[dict[str, Any]], local_repos: dict[str, str]) -> list[str]:
+def _extract_crane_alert_id(detail_url: str | None) -> str | None:
+    if not detail_url:
+        return None
+    match = CRANE_ALERT_ID_RE.search(detail_url)
+    return match.group(1) if match else None
+
+
+def _candidate_tls_topics(
+    matched_apps: list[dict[str, Any]],
+    local_repos: dict[str, str],
+    extra_log_paths: list[str] | None = None,
+) -> list[str]:
     seen: set[str] = set()
     topics: list[str] = []
 
@@ -1285,6 +1427,8 @@ def _candidate_tls_topics(matched_apps: list[dict[str, Any]], local_repos: dict[
             seen.add(clean)
             topics.append(clean)
 
+    for lp in extra_log_paths or []:
+        _add(lp)
     for m in matched_apps:
         app = str(m.get("name") or "").strip()
         _add(app)
@@ -1330,65 +1474,173 @@ class FastContextCollector:
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return 1, "", ""
 
-    def _collect_cockpit_app(self, app: str) -> list[str]:
-        lines: list[str] = []
-        wl_rc, wl_out, _ = self._run_cmd(
-            [
-                self.cockpit_binary,
-                "service",
-                "workload",
-                "list",
-                "--cluster",
-                DEFAULT_PROD_CLUSTER,
-                "--namespace",
-                DEFAULT_PROD_NAMESPACE,
-                "--app",
-                app,
-                "--no-color",
-                "-o",
-                "json",
-            ]
+    def _fetch_cockpit_app_info(self, app: str) -> dict[str, str]:
+        rc, out, _ = self._run_cmd(
+            [self.cockpit_binary, "app", "info", app, "--no-color", "-o", "json"]
         )
-        wl_data = _parse_json_envelope(wl_out) if wl_rc == 0 else None
-        if isinstance(wl_data, list):
-            if wl_data:
-                items = [
-                    f"`{w.get('Name')}` (Ready={w.get('Ready')}, Age={w.get('Age')})"
-                    for w in wl_data[:5]
-                    if isinstance(w, dict)
-                ]
-                lines.append(f"- `{app}` Workload ({DEFAULT_PROD_CLUSTER}/{DEFAULT_PROD_NAMESPACE}): {', '.join(items)}")
-            else:
-                lines.append(f"- `{app}` Workload ({DEFAULT_PROD_CLUSTER}/{DEFAULT_PROD_NAMESPACE}): 无")
+        data = _parse_json_envelope(out) if rc == 0 else None
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and (item.get("Name") or item.get("Namespace") or item.get("LogPath")):
+                    return {str(k): str(v or "").strip() for k, v in item.items()}
+        elif isinstance(data, dict) and (data.get("Name") or data.get("Namespace") or data.get("LogPath")):
+            return {str(k): str(v or "").strip() for k, v in data.items()}
+        return {}
 
-        pod_rc, pod_out, _ = self._run_cmd(
+    def _collect_cockpit_alert(self, alert: AlertCard) -> list[str]:
+        alert_id = _extract_crane_alert_id(alert.detail_url)
+        if not alert_id:
+            return []
+        rc, out, _ = self._run_cmd(
+            [self.cockpit_binary, "alert", "describe", alert_id, "--no-color", "-o", "json"]
+        )
+        data = _parse_json_envelope(out) if rc == 0 else None
+        if not isinstance(data, dict) or not (data.get("id") or data.get("status")):
+            return []
+        bits: list[str] = []
+        status = str(data.get("status") or "").strip()
+        if status:
+            bits.append(f"实时状态={status}")
+        obj_type = str(data.get("objectType") or "").strip()
+        obj_id = str(data.get("objectId") or "").strip()
+        if obj_type or obj_id:
+            bits.append(f"对象={obj_type}:{obj_id}".strip(":"))
+        followup = str(data.get("followupStatus") or "").strip()
+        if followup:
+            bits.append(f"跟进={followup}")
+        fb_content = str(data.get("feedbackContent") or "").strip()
+        fb_detail = _sanitize_error_line(str(data.get("feedbackDetail") or "").strip(), 100)
+        if fb_content or fb_detail:
+            bits.append(f"反馈={fb_content}{f'({fb_detail})' if fb_detail else ''}")
+        if data.get("silenced") is True:
+            bits.append("已静默=true")
+        lines = [f"- Crane 告警详情 (`ID={alert_id}`): " + "，".join(bits)] if bits else []
+        links = data.get("links")
+        if isinstance(links, list):
+            dash_urls = [
+                f"{item.get('name')}: {item.get('url')}"
+                for item in links[:2]
+                if isinstance(item, dict) and item.get("url") and "grafana" in str(item.get("url")).lower()
+            ]
+            if dash_urls:
+                lines.append(f"  - 关联监控链接: {' | '.join(dash_urls)}")
+        return lines
+
+    def _collect_cockpit_app(
+        self,
+        app: str,
+        *,
+        app_info: dict[str, str] | None = None,
+        current_alert_id: str | None = None,
+    ) -> list[str]:
+        lines: list[str] = []
+        info = app_info if app_info is not None else self._fetch_cockpit_app_info(app)
+        namespace = (info.get("Namespace") or "").strip() or DEFAULT_PROD_NAMESPACE
+        if info:
+            meta_bits = [
+                f"{lbl}={info[key]}"
+                for lbl, key in (
+                    ("TechStack", "TechStack"),
+                    ("Namespace", "Namespace"),
+                    ("LogPath", "LogPath"),
+                    ("Repo", "RepoURL"),
+                )
+                if info.get(key)
+            ]
+            if meta_bits:
+                lines.append(f"- `{app}` 元信息: {', '.join(meta_bits)}")
+
+        # Discover active production clusters via cockpit 1.2.2 `app cluster list`
+        cl_rc, cl_out, _ = self._run_cmd(
             [
                 self.cockpit_binary,
-                "service",
-                "pod",
+                "app",
+                "cluster",
                 "list",
-                "--cluster",
-                DEFAULT_PROD_CLUSTER,
-                "--namespace",
-                DEFAULT_PROD_NAMESPACE,
-                "--app",
                 app,
+                "--environment",
+                "pro",
                 "--no-color",
                 "-o",
                 "json",
             ]
         )
-        pod_data = _parse_json_envelope(pod_out) if pod_rc == 0 else None
-        if isinstance(pod_data, list) and pod_data:
-            running = sum(1 for p in pod_data if isinstance(p, dict) and p.get("Status") == "Running")
-            restarts = sum(_parse_int(p.get("RestartCount")) or 0 for p in pod_data if isinstance(p, dict))
-            unhealthy = [
-                f"{p.get('Name')}({p.get('Status')},R={p.get('RestartCount')})"
-                for p in pod_data
-                if isinstance(p, dict) and (p.get("Status") != "Running" or (_parse_int(p.get("RestartCount")) or 0) > 0)
-            ]
-            extra = f"，异常/重启 Pod: {', '.join(unhealthy[:4])}" if unhealthy else ""
-            lines.append(f"- `{app}` Pods: {running}/{len(pod_data)} Running，总重启={restarts}{extra}")
+        cl_data = _parse_json_envelope(cl_out) if cl_rc == 0 else None
+        clusters: list[str] = []
+        if isinstance(cl_data, list):
+            for item in cl_data:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("Active") or "true").strip().lower() == "false":
+                    continue
+                slug = str(item.get("Cluster") or "").strip()
+                if slug and slug not in clusters:
+                    clusters.append(slug)
+        if not clusters:
+            clusters = [DEFAULT_PROD_CLUSTER]
+        else:
+            clusters.sort(key=lambda c: (0 if c == DEFAULT_PROD_CLUSTER else 1, c))
+            clusters = clusters[:2]
+
+        for cluster in clusters:
+            wl_rc, wl_out, _ = self._run_cmd(
+                [
+                    self.cockpit_binary,
+                    "service",
+                    "workload",
+                    "list",
+                    "--cluster",
+                    cluster,
+                    "--namespace",
+                    namespace,
+                    "--app",
+                    app,
+                    "--no-color",
+                    "-o",
+                    "json",
+                ]
+            )
+            wl_data = _parse_json_envelope(wl_out) if wl_rc == 0 else None
+            if isinstance(wl_data, list):
+                if wl_data:
+                    items = [
+                        f"`{w.get('Name')}` (Ready={w.get('Ready')}, Age={w.get('Age')})"
+                        for w in wl_data[:5]
+                        if isinstance(w, dict)
+                    ]
+                    lines.append(f"- `{app}` Workload ({cluster}/{namespace}): {', '.join(items)}")
+                else:
+                    lines.append(f"- `{app}` Workload ({cluster}/{namespace}): 无")
+
+            pod_rc, pod_out, _ = self._run_cmd(
+                [
+                    self.cockpit_binary,
+                    "service",
+                    "pod",
+                    "list",
+                    "--cluster",
+                    cluster,
+                    "--namespace",
+                    namespace,
+                    "--app",
+                    app,
+                    "--no-color",
+                    "-o",
+                    "json",
+                ]
+            )
+            pod_data = _parse_json_envelope(pod_out) if pod_rc == 0 else None
+            if isinstance(pod_data, list) and pod_data:
+                running = sum(1 for p in pod_data if isinstance(p, dict) and p.get("Status") == "Running")
+                restarts = sum(_parse_int(p.get("RestartCount")) or 0 for p in pod_data if isinstance(p, dict))
+                unhealthy = [
+                    f"{p.get('Name')}({p.get('Status')},R={p.get('RestartCount')})"
+                    for p in pod_data
+                    if isinstance(p, dict) and (p.get("Status") != "Running" or (_parse_int(p.get("RestartCount")) or 0) > 0)
+                ]
+                extra = f"，异常/重启 Pod: {', '.join(unhealthy[:4])}" if unhealthy else ""
+                cluster_tag = f" ({cluster})" if len(clusters) > 1 else ""
+                lines.append(f"- `{app}` Pods{cluster_tag}: {running}/{len(pod_data)} Running，总重启={restarts}{extra}")
 
         rel_rc, rel_out, _ = self._run_cmd(
             [self.cockpit_binary, "deploy", "release", "list", "--app", app, "--no-color", "-o", "json"]
@@ -1403,6 +1655,26 @@ class FastContextCollector:
                 for r in chosen
             ]
             lines.append(f"- `{app}` 近期发布: " + "；".join(rel_bits))
+
+        # Check concurrent firing alerts related to this app via cockpit 1.2.2 `alert related`
+        al_rc, al_out, _ = self._run_cmd(
+            [self.cockpit_binary, "alert", "related", "--app", app, "--no-color", "-o", "json"]
+        )
+        al_data = _parse_json_envelope(al_out) if al_rc == 0 else None
+        if isinstance(al_data, list) and al_data:
+            firing = [
+                a
+                for a in al_data
+                if isinstance(a, dict)
+                and str(a.get("Status") or "").strip().lower() == "firing"
+                and str(a.get("ID") or "").strip() != (current_alert_id or "")
+            ]
+            if firing:
+                rel_alerts = [
+                    f"ID={a.get('ID')} [{a.get('Severity')}] {a.get('Name')} (since {a.get('StartsAt')})"
+                    for a in firing[:4]
+                ]
+                lines.append(f"- `{app}` 其他触发中关联告警: " + "；".join(rel_alerts))
         return lines
 
     def _prom_request(
@@ -1470,11 +1742,14 @@ class FastContextCollector:
         if cfg_err or not g_url or not g_tok:
             return []
         owns_client = self.http_client is None
+        host = (urlparse(g_url).hostname or "").lower()
+        bypass_proxy = host.endswith(".aihuishou.com")
         client = self.http_client or httpx.Client(
             headers={"Authorization": f"Bearer {g_tok}"},
             timeout=httpx.Timeout(self.timeout_seconds),
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
             follow_redirects=False,
+            trust_env=not bypass_proxy,
         )
         headers = {"Authorization": f"Bearer {g_tok}"}
         if not owns_client:
@@ -1905,8 +2180,9 @@ class FastContextCollector:
         alert_dt: datetime,
         recovered_dt: datetime | None,
         now_dt: datetime,
+        extra_log_paths: list[str] | None = None,
     ) -> list[str]:
-        candidates = _candidate_tls_topics(matched_apps, local_repos)
+        candidates = _candidate_tls_topics(matched_apps, local_repos, extra_log_paths=extra_log_paths)
         if not candidates:
             return []
         topic_filter = " OR ".join(f'topic: "{t}"' for t in candidates)
@@ -1998,14 +2274,45 @@ class FastContextCollector:
 
         matched_names = [str(m.get("name") or "").strip() for m in matched_apps if m.get("name")]
         primary_apps = matched_names[:2]
+        current_alert_id = _extract_crane_alert_id(alert.detail_url)
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            cockpit_futs = [pool.submit(self._collect_cockpit_app, app) for app in primary_apps]
+        # Quick parallel `cockpit app info` lookup first (~0.12s) to supply exact Namespace & LogPath to TLS/Cockpit.
+        app_infos: dict[str, dict[str, str]] = {}
+        extra_log_paths: list[str] = []
+        if primary_apps:
+            with ThreadPoolExecutor(max_workers=len(primary_apps)) as info_pool:
+                info_futs = {app: info_pool.submit(self._fetch_cockpit_app_info, app) for app in primary_apps}
+                for app, fut in info_futs.items():
+                    info = fut.result()
+                    app_infos[app] = info
+                    lp = (info.get("LogPath") or "").strip()
+                    if lp:
+                        extra_log_paths.append(lp)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            alert_fut = pool.submit(self._collect_cockpit_alert, alert)
+            cockpit_futs = [
+                pool.submit(
+                    self._collect_cockpit_app,
+                    app,
+                    app_info=app_infos.get(app, {}),
+                    current_alert_id=current_alert_id,
+                )
+                for app in primary_apps
+            ]
             prom_fut = pool.submit(self._collect_prometheus, alert, matched_names, alert_dt, now_dt)
-            tls_fut = pool.submit(self._collect_tls, matched_apps, local_repos, alert_dt, recovered_dt, now_dt)
+            tls_fut = pool.submit(
+                self._collect_tls,
+                matched_apps,
+                local_repos,
+                alert_dt,
+                recovered_dt,
+                now_dt,
+                extra_log_paths,
+            )
             git_fut = pool.submit(self._collect_git_logs, local_repos)
 
-            cockpit_lines: list[str] = []
+            cockpit_lines: list[str] = alert_fut.result()
             for fut in cockpit_futs:
                 cockpit_lines.extend(fut.result())
             prom_lines = prom_fut.result()
@@ -2137,7 +2444,10 @@ def build_diagnosis_prompt(
     - **RocketMQ / 阿里云网络 / CDN**：`{CLOUDMONITOR_DATASOURCE_UID}`（`cloudmonitor_databases`）— `AliyunRocketmq_{{ConsumerLagLatencyPerGidTopic,ThrottledSendRequestsPerInstance,ThrottledReceiveRequestsPerInstance,SendDLQMessageCountPerGidTopic}}`（`rocketmq_name="pro"`, `instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"`）、`AliyunVpceip_*`、`AliyunPhysicalconnection_*`、`AliyunCdn_BPS`
     - **日志派生指标**：`{LOG_METRICS_DATASOURCE_UID}`（`aliyun-sls.pro-jd-sh-service.log-metrics`）— `rocketmq_gid_lack`、`rocketmq_error_counter`、`app_error_count`
   - **Istio 网关 TLS 数据源 UID**：上海 `{ISTIO_GATEWAY_SH_UID}`、北京 `{ISTIO_GATEWAY_BJ_UID}`
-  - **生产 K8s 主集群 / 命名空间**：`{DEFAULT_PROD_CLUSTER}` / `{DEFAULT_PROD_NAMESPACE}`（次集群 `prod-hk`）
+  - **生产 K8s 主集群 / 命名空间**：默认 `{DEFAULT_PROD_CLUSTER}` / `{DEFAULT_PROD_NAMESPACE}`（次集群 `prod-hk`、`prod-jd-golden`、`pro-aliyun-ai` 等；具体以 `cockpit app info` / `cockpit app cluster list` 为准）
+  - **Cockpit CLI (`v1.2.2`, 严格只读子命令)**：
+    - 应用与实例：`cockpit app info <app> --no-color -o json`（查 `Namespace` / `LogPath` / `RepoURL` / `TechStack`）、`cockpit app cluster list <app> --environment pro --no-color -o json`、`cockpit app rate-limit list <app> --cluster <cluster> --no-color -o json`、`cockpit service workload|pod list|describe`、`cockpit deploy release list --app <app>`
+    - 告警与资源目录：`cockpit alert describe <alert-id> --no-color -o json`、`cockpit alert related --app <app> --no-color -o json`、`cockpit catalog domain|mq list --no-color -o json`（严禁执行 `feedback`/`restart`/`deploy`/`delete` 等写操作；如遇认证失效提示执行 `cockpit auth <ACCESS_TOKEN>`）
   - **火山引擎 TLS `pro-jd-sh-service` TopicId**：
     - `access`：`{TLS_ACCESS_TOPIC_ID}` | `info`：`{TLS_INFO_TOPIC_ID}` | `warn`：`{TLS_WARN_TOPIC_ID}` | `error`：`{TLS_ERROR_TOPIC_ID}`
     - **字段约定**：应用列名为 **`topic`**（不是 `app`），日志正文为 **`__content__`**；查样本一律用 SQL 聚合（如 `| select topic, substr(__content__, 1, 260) as msg, count(*) as cnt group by topic, msg order by cnt desc limit 10`）避免触发大结果报错。
@@ -3387,6 +3697,7 @@ class SreAlertMonitor:
 
         extra_issues: list[ToolStatus] = []
         ownership_err = getattr(self.ownership, "last_error", None)
+        ownership_fix = getattr(self.ownership, "last_error_fix", None)
         if ownership_err:
             extra_issues.append(
                 ToolStatus(
@@ -3394,7 +3705,7 @@ class SreAlertMonitor:
                     ok=False,
                     tier="core",
                     reason=f"刷新失败，当前回退使用旧缓存（{ownership_err}）",
-                    fix="检查 Crane 登录态或执行 `cockpit app list` 核验",
+                    fix=ownership_fix or "确认内网/VPN 连通，并执行 `cockpit cluster list` 核验（认证失效时执行 `cockpit auth <ACCESS_TOKEN>`）",
                     source="ownership",
                 )
             )
@@ -3539,6 +3850,8 @@ class SreAlertMonitor:
         state: dict[str, Any],
         alert: AlertCard,
         error_text: str,
+        *,
+        fix_text: str | None = None,
     ) -> None:
         if self.no_send or self.dry_run or self.notifier is None:
             return
@@ -3548,6 +3861,7 @@ class SreAlertMonitor:
             return
         apps_text = "、".join(f"`{_escape_inline(a)}`" for a in alert.candidate_apps) or "-"
         link_bit = f" | [Crane 告警详情]({alert.detail_url})" if alert.detail_url else ""
+        suggested_fix = fix_text or "确认公司内网/VPN 连通后运行 `cockpit cluster list` 核验，认证失效时执行 `cockpit auth <ACCESS_TOKEN>`。"
         markdown = "\n".join(
             [
                 "⚠️ **【SRE 告警工具不可用提醒】Cockpit 无法校验应用归属**",
@@ -3555,8 +3869,8 @@ class SreAlertMonitor:
                 f"- **相关应用**：{apps_text}",
                 f"- **告警编号**：`{_escape_inline(alert.alert_code)}`{link_bit}",
                 f"- **工具异常**：`Cockpit (Crane)` — {_escape_inline(error_text)}",
-                "- **当前处理**：已暂停推进水位线，修复 `cockpit` 登录态后将自动重试该告警分析。",
-                "- **建议修复**：运行 `cockpit app list --no-color -o json` 核验并重新登录 Crane。",
+                "- **当前处理**：已暂停推进水位线，待 `cockpit` 恢复可用后将自动重试该告警分析。",
+                f"- **建议修复**：{_escape_inline(suggested_fix)}",
             ]
         )
         bucket = int(now_ts // max(1, self.ownership_alert_cooldown_seconds))
@@ -3568,19 +3882,37 @@ class SreAlertMonitor:
         except DeliveryError as exc:
             _log("ownership_tool_alert_failed", error=str(exc))
 
-    def _maybe_notify_stale_cockpit(self, state: dict[str, Any], error_text: str) -> None:
+    def _maybe_notify_stale_cockpit(
+        self,
+        state: dict[str, Any],
+        error_text: str,
+        *,
+        error_kind: str | None = None,
+        fix_text: str | None = None,
+    ) -> None:
         if self.no_send or self.dry_run or self.notifier is None:
+            return
+        # When the Mac is simply off corporate intranet/VPN during off-hours and a valid local cache exists,
+        # avoid waking the user with misleading re-login alerts for non-owned alerts (owned alerts still surface
+        # the exact tool-unavailable banner at the top of the diagnosis DM).
+        if error_kind == "network":
+            _log(
+                "cockpit_refresh_offline_using_cache",
+                cached_count=self.ownership.cached_count,
+                error=error_text,
+            )
             return
         now_ts = time.time()
         last_notified = float(state.get("last_stale_cockpit_notified_at") or 0.0)
         if now_ts - last_notified < self.failure_alert_cooldown_seconds:
             return
+        suggested_fix = fix_text or "运行 `cockpit cluster list` 核验 Crane 状态，认证失效时执行 `cockpit auth <ACCESS_TOKEN>`。"
         markdown = "\n".join(
             [
                 "⚠️ **【SRE 告警工具异常提醒】Cockpit 应用清单刷新失败**",
                 f"- **工具异常**：`Cockpit (Crane)` — {_escape_inline(error_text)}",
                 f"- **当前影响**：暂时沿用本地缓存（{self.ownership.cached_count} 个应用）做归属判断，新增或转交的应用可能无法及时识别，且深度诊断时无法查实时 Pod/发布状态。",
-                "- **建议修复**：运行 `cockpit app list` 核验并刷新 Crane 登录态。",
+                f"- **建议修复**：{_escape_inline(suggested_fix)}",
             ]
         )
         bucket = int(now_ts // max(1, self.failure_alert_cooldown_seconds))
@@ -3588,7 +3920,7 @@ class SreAlertMonitor:
         try:
             self.notifier.send_markdown(markdown, idempotency_key=idem, dry_run=False)
             state["last_stale_cockpit_notified_at"] = now_ts
-            _log("stale_cockpit_alert_sent")
+            _log("stale_cockpit_alert_sent", error_kind=error_kind or "other")
         except DeliveryError as exc:
             _log("stale_cockpit_alert_failed", error=str(exc))
 
@@ -3720,7 +4052,7 @@ class SreAlertMonitor:
                         "source": "ownership",
                     }
                 ]
-                self._maybe_notify_ownership_failure(state, alert, str(exc))
+                self._maybe_notify_ownership_failure(state, alert, str(exc), fix_text=exc.fix)
                 save_state(state, self.state_file)
                 _log(
                     "ownership_check_failed",
@@ -3736,7 +4068,12 @@ class SreAlertMonitor:
             if not matched_apps:
                 stale_err = getattr(self.ownership, "last_error", None)
                 if stale_err:
-                    self._maybe_notify_stale_cockpit(state, stale_err)
+                    self._maybe_notify_stale_cockpit(
+                        state,
+                        stale_err,
+                        error_kind=getattr(self.ownership, "last_error_kind", None),
+                        fix_text=getattr(self.ownership, "last_error_fix", None),
+                    )
                 stats["skipped_not_owned"] += 1
                 _log(
                     "alert_skipped_not_owned",

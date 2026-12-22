@@ -246,10 +246,26 @@ def _build_launchd_path(*executables: Path | None) -> str:
     return ":".join(entries)
 
 
+INTRANET_NO_PROXY_HOSTS = ("localhost", "127.0.0.1", ".aihuishou.com")
+
+
+def _merge_no_proxy(existing: str) -> str:
+    entries: list[str] = []
+    for raw in existing.split(","):
+        item = raw.strip()
+        if item and item not in entries:
+            entries.append(item)
+    for host in INTRANET_NO_PROXY_HOSTS:
+        if host not in entries:
+            entries.append(host)
+    return ",".join(entries)
+
+
 def safe_loopback_proxy_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     """Copy only credential-free loopback proxy settings for launchd background runs."""
     source = os.environ if environ is None else environ
     copied: dict[str, str] = {}
+    has_proxy_url = False
     for key in PROXY_URL_KEYS:
         raw = (source.get(key) or "").strip()
         if not raw or "@" in raw:
@@ -262,10 +278,13 @@ def safe_loopback_proxy_env(environ: dict[str, str] | None = None) -> dict[str, 
         if parsed.hostname not in LOOPBACK_HOSTS or not parsed.port:
             continue
         copied[key] = raw
+        has_proxy_url = True
     for key in NO_PROXY_KEYS:
         raw = (source.get(key) or "").strip()
         if raw and NO_PROXY_SAFE_RE.fullmatch(raw):
-            copied[key] = raw
+            copied[key] = _merge_no_proxy(raw) if has_proxy_url else raw
+    if has_proxy_url and not any(k in copied for k in NO_PROXY_KEYS):
+        copied["no_proxy"] = ",".join(INTRANET_NO_PROXY_HOSTS)
     return copied
 
 

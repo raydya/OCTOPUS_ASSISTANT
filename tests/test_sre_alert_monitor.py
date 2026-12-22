@@ -423,8 +423,9 @@ def test_cockpit_ownership_resolver_raises_without_cache(tmp_path, monkeypatch):
         lambda *a, **kw: CompletedProcess(["cockpit"], 0, stdout=json.dumps({"message": "unauthorized"}), stderr=""),
     )
     resolver = sm.CockpitOwnershipResolver(cache_path=tmp_path / "missing.json")
-    with pytest.raises(sm.OwnershipError, match="错误消息"):
+    with pytest.raises(sm.OwnershipError, match="认证或权限异常") as exc_info:
         resolver.match_owned_apps(["logistics-service"])
+    assert exc_info.value.kind == "auth"
 
 
 def test_find_local_repos(tmp_path):
@@ -1352,6 +1353,222 @@ def test_fast_context_collector_routes_redis_mq_error_and_middleware_metrics(tmp
         collector.collect(ob_alert, [{"name": "content-audit-service"}], {})
     assert any('ob_sysstat{stat_id="140013"' in q and "risk_decision" in q for _, q in seen_requests)
     assert any("ob_clog_max_sync_delay_seconds" in q for _, q in seen_requests)
+
+
+def test_cockpit_exit0_network_and_auth_error_classification(tmp_path, monkeypatch):
+    # 1. Exit-0 Go network error (the exact bug that previously printed "返回非数组 JSON")
+    net_stdout = 'Get "https://crane-api.aihuishou.com/api/v1/apps?onlyMine=true": dial tcp: lookup crane-api.aihuishou.com: no such host\n'
+    monkeypatch.setattr(
+        sm.subprocess,
+        "run",
+        lambda cmd, **kw: CompletedProcess(cmd, 0, stdout=net_stdout, stderr=""),
+    )
+    resolver = sm.CockpitOwnershipResolver(cockpit_binary="/opt/homebrew/bin/cockpit", cache_path=tmp_path / "cache.json")
+    with pytest.raises(sm.OwnershipError) as exc_net:
+        resolver.ensure_loaded(force=True)
+    assert exc_net.value.kind == "network"
+    assert "无法连接 Crane 内网接口" in str(exc_net.value)
+    assert "内网/VPN" in (exc_net.value.fix or "")
+    assert resolver.last_error_kind == "network"
+
+    prober = sm.ToolHealthProber(cockpit_binary="/opt/homebrew/bin/cockpit")
+    st_net = prober.probe_cockpit()
+    assert st_net.ok is False
+    assert "无法连接 Crane 内网接口" in (st_net.reason or "")
+
+    # 2. Exit-0 auth/token failure -> recommends `cockpit auth <ACCESS_TOKEN>`
+    monkeypatch.setattr(
+        sm.subprocess,
+        "run",
+        lambda cmd, **kw: CompletedProcess(cmd, 0, stdout=json.dumps({"message": "401 Unauthorized: invalid token"}), stderr=""),
+    )
+    with pytest.raises(sm.OwnershipError) as exc_auth:
+        resolver.ensure_loaded(force=True)
+    assert exc_auth.value.kind == "auth"
+    assert "cockpit auth <ACCESS_TOKEN>" in (exc_auth.value.fix or "")
+    assert resolver.last_error_kind == "auth"
+
+    st_auth = prober.probe_cockpit()
+    assert st_auth.ok is False
+    assert "cockpit auth <ACCESS_TOKEN>" in (st_auth.fix or "")
+
+
+def test_stale_cockpit_suppresses_offline_network_dm_but_alerts_on_auth_error(tmp_path):
+    class StaleOwnership(FakeOwnership):
+        def __init__(self, *, last_error: str, last_error_kind: str, last_error_fix: str):
+            super().__init__({"logistics-service": {"name": "logistics-service"}})
+            self.last_error = last_error
+            self.last_error_kind = last_error_kind
+            self.last_error_fix = last_error_fix
+
+    non_owned_card = (
+        '<card title="应用错误请求速率[每秒错误数]过高">\n'
+        "「pro」\n"
+        "服务\n\n"
+        "**recycle-business-center**\n"
+        "时间\n\n"
+        "**2026-12-22 00:25:00**\n"
+        "编号\n\n"
+        "non-owned-1\n"
+        "负责团队\n\n"
+        "**其他团队**\n"
+        "相关应用\n\n"
+        "**recycle-business-center**\n"
+        "等级\n\n"
+        "**Critical**\n"
+        "---\n"
+        "非本人应用告警\n"
+        "</card>"
+    )
+    page = [_make_bot_msg(message_id="om_off_1", position=501, content=non_owned_card)]
+
+    # Case A: offline intranet/VPN (kind="network") with valid cache -> skip noisy midnight DM
+    state_net = tmp_path / "state_net.json"
+    sm.save_state({"initialized": True, "last_message_position": 500}, state_net)
+    notifier_net = FakeNotifier()
+    mon_net = sm.SreAlertMonitor(
+        reader=FakeReader(pages=[page]),
+        ownership=StaleOwnership(
+            last_error="cockpit app list 失败：无法连接 Crane 内网接口（no such host）",
+            last_error_kind="network",
+            last_error_fix="确认本机已接入公司内网/VPN 且网络畅通",
+        ),
+        diagnoser=FakeDiagnoser(sm.DiagnosisResult(ok=True, markdown="ok")),
+        notifier=notifier_net,
+        state_file=state_net,
+        archive_dir=tmp_path / "a1",
+        rere_dir=tmp_path,
+    )
+    out_net = mon_net.poll_once()
+    assert out_net["skipped_not_owned"] == 1
+    assert notifier_net.calls == []
+
+    # Case B: genuine auth failure (kind="auth") with cache -> DO send DM with `cockpit auth <ACCESS_TOKEN>`
+    state_auth = tmp_path / "state_auth.json"
+    sm.save_state({"initialized": True, "last_message_position": 500}, state_auth)
+    notifier_auth = FakeNotifier()
+    mon_auth = sm.SreAlertMonitor(
+        reader=FakeReader(pages=[page]),
+        ownership=StaleOwnership(
+            last_error="cockpit app list 失败：Crane 认证或权限异常（401 Unauthorized）",
+            last_error_kind="auth",
+            last_error_fix="执行 cockpit auth <ACCESS_TOKEN> 重新认证 Crane",
+        ),
+        diagnoser=FakeDiagnoser(sm.DiagnosisResult(ok=True, markdown="ok")),
+        notifier=notifier_auth,
+        state_file=state_auth,
+        archive_dir=tmp_path / "a2",
+        rere_dir=tmp_path,
+    )
+    out_auth = mon_auth.poll_once()
+    assert out_auth["skipped_not_owned"] == 1
+    assert len(notifier_auth.calls) == 1
+    assert "cockpit auth <ACCESS_TOKEN>" in notifier_auth.calls[0]["markdown"]
+
+
+def test_fast_context_collector_cockpit_122_metadata_clusters_and_alert_commands(tmp_path, monkeypatch):
+    mcp_cfg = tmp_path / "mcp.json"
+    mcp_cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if "cockpit" in cmd[0]:
+            if cmd[1:3] == ["app", "info"]:
+                return CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "Name": "logistics-service",
+                                "Namespace": "python-service",
+                                "LogPath": "opt-logistics-custom",
+                                "TechStack": "Python",
+                                "RepoURL": "https://code.aihuishou.com/opt-service/opt-logistics",
+                            }
+                        ]
+                    ),
+                    stderr="",
+                )
+            if cmd[1:4] == ["app", "cluster", "list"]:
+                return CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {"Cluster": "prod-hk", "Active": "true", "Environment": "pro"},
+                            {"Cluster": "prod-jd-cloud", "Active": "true", "Environment": "pro"},
+                            {"Cluster": "prod-old", "Active": "false", "Environment": "pro"},
+                        ]
+                    ),
+                    stderr="",
+                )
+            if cmd[1:3] == ["alert", "describe"]:
+                return CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "id": 86456,
+                            "status": "firing",
+                            "objectType": "mysql",
+                            "objectId": "mysql-rds-01",
+                            "followupStatus": "已跟进",
+                            "feedbackContent": "硬扛",
+                            "feedbackDetail": "迁移中",
+                            "silenced": False,
+                            "links": [{"name": "仪表盘", "url": "https://grafana.aihuishou.com/d/abc"}],
+                        }
+                    ),
+                    stderr="",
+                )
+            if cmd[1:3] == ["alert", "related"]:
+                return CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {"ID": "86456", "Status": "firing", "Severity": "Critical", "Name": "self", "StartsAt": "2026-12-18"},
+                            {"ID": "79026", "Status": "firing", "Severity": "Warning", "Name": "TiDB 硬盘占用超过70%-WARN", "StartsAt": "2026-12-17"},
+                        ]
+                    ),
+                    stderr="",
+                )
+            if cmd[1:4] == ["service", "workload", "list"]:
+                cluster = cmd[cmd.index("--cluster") + 1]
+                ns = cmd[cmd.index("--namespace") + 1]
+                return CompletedProcess(cmd, 0, stdout=json.dumps([{"Name": f"wl-{cluster}-{ns}", "Ready": "2/2", "Age": "1d"}]), stderr="")
+            if cmd[1:4] == ["service", "pod", "list"]:
+                return CompletedProcess(cmd, 0, stdout=json.dumps([{"Name": "p1", "Status": "Running", "RestartCount": "0"}]), stderr="")
+        if "ve" in cmd[0]:
+            return CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"AnalysisResult": {"Data": []}}}), stderr="")
+        return CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(sm.subprocess, "run", fake_run)
+    card_with_id = MYSQL_ALERT_CARD + "\n---\n[详情](https://crane.aihuishou.com/dev/alert/86456)\n</card>"
+    alert = sm.parse_alert_card(_make_bot_msg(message_id="om_c122", position=1, content=card_with_id))
+    assert alert is not None
+    collector = sm.FastContextCollector(cockpit_binary="/opt/homebrew/bin/cockpit", ve_binary="/nvm/bin/ve", mcp_config_path=mcp_cfg)
+    ctx_md, _ = collector.collect(alert, [{"name": "logistics-service"}], {})
+
+    assert "ID=86456" in ctx_md
+    assert "实时状态=firing" in ctx_md
+    assert "反馈=硬扛(迁移中)" in ctx_md
+    assert "Namespace=python-service" in ctx_md
+    assert "LogPath=opt-logistics-custom" in ctx_md
+    assert "wl-prod-jd-cloud-python-service" in ctx_md
+    assert "wl-prod-hk-python-service" in ctx_md
+    assert "wl-prod-old" not in ctx_md
+    assert "TiDB 硬盘占用超过70%-WARN" in ctx_md
+    assert "opt-logistics-custom" in ctx_md  # injected into TLS topic candidates!
+
+    prompt = sm.build_diagnosis_prompt(alert, [{"name": "logistics-service"}], {}, fast_context_markdown=ctx_md)
+    assert "cockpit app info" in prompt
+    assert "cockpit alert describe" in prompt
+    assert "cockpit auth <ACCESS_TOKEN>" in prompt
+
 
 
 
