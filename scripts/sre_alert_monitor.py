@@ -48,14 +48,13 @@ TLS_WARN_TOPIC_ID = "edb54b65-4529-46c4-8b5d-cb03da9c84a5"
 TLS_ERROR_TOPIC_ID = "0995873f-2cd2-4aae-b5f7-353e4b227436"
 PROMETHEUS_DATASOURCE_UID = "fftmr3orskum8a"
 CLOUDMONITOR_DATASOURCE_UID = "0gMr-BdVk"
-LOG_METRICS_DATASOURCE_UID = "EHpoVN5Ik"
 TIDB_PROMETHEUS_DATASOURCE_UID = "Zu2SWmvSz"
 ISTIO_GATEWAY_SH_UID = "dfxosjify1og0e"
 ISTIO_GATEWAY_BJ_UID = "afz77qtgxm48wb"
 DEFAULT_ROCKETMQ_INSTANCE_ID = "MQ_INST_1750351075052908_E13FCQxx"
 DEFAULT_PROD_CLUSTER = "prod-jd-cloud"
 DEFAULT_PROD_NAMESPACE = "java-service"
-INTRANET_NO_PROXY_HOSTS = ("localhost", "127.0.0.1", ".aihuishou.com")
+INTRANET_NO_PROXY_HOSTS = ("localhost", "127.0.0.1", ".aihuishou.com", ".volces.com")
 PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
 CRANE_ALERT_ID_RE = re.compile(r"/alert/(\d+)")
 
@@ -74,7 +73,7 @@ DEFAULT_AGY_EFFORT = "medium"
 DEFAULT_CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 10
 DEFAULT_FAILURE_ALERT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_OWNERSHIP_ALERT_COOLDOWN_SECONDS = 1800
-DEFAULT_TOOL_PROBE_TIMEOUT_SECONDS = 8.0
+DEFAULT_TOOL_PROBE_TIMEOUT_SECONDS = 15.0
 MAX_PROCESSED_HISTORY = 500
 MAX_FEISHU_MARKDOWN_CHARS = 12000
 
@@ -1128,6 +1127,8 @@ class ToolHealthProber:
                     DEFAULT_ALIYUN_DMS_TID,
                     "--search-key",
                     "__probe__",
+                    "--page-number",
+                    "1",
                     "--page-size",
                     "1",
                 ],
@@ -1451,7 +1452,7 @@ class FastContextCollector:
         cockpit_binary: str = "cockpit",
         ve_binary: str = "ve",
         mcp_config_path: Path = DEFAULT_MCP_CONFIG,
-        timeout_seconds: float = 8.0,
+        timeout_seconds: float = 15.0,
         http_client: httpx.Client | None = None,
     ):
         self.cockpit_binary = cockpit_binary
@@ -2141,7 +2142,7 @@ class FastContextCollector:
                 client.close()
         return lines
 
-    def _tls_query(self, topic_id: str, query: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    def _tls_query(self, topic_id: str, query: str, start_ms: int, end_ms: int) -> list[dict[str, Any]] | None:
         payload = json.dumps(
             {
                 "TopicId": topic_id,
@@ -2165,10 +2166,10 @@ class FastContextCollector:
             ]
         )
         if rc != 0:
-            return []
+            return None
         body = _parse_json_envelope(out)
         if not isinstance(body, dict) or body.get("error"):
-            return []
+            return None
         analysis = (body.get("data") or {}).get("AnalysisResult")
         rows = analysis.get("Data") if isinstance(analysis, dict) else None
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
@@ -2205,7 +2206,7 @@ class FastContextCollector:
             "count(*) as cnt group by topic, snippet order by cnt desc limit 5"
         )
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             f_err_win = pool.submit(self._tls_query, TLS_ERROR_TOPIC_ID, count_sql, w_s, w_e)
             f_warn_win = pool.submit(self._tls_query, TLS_WARN_TOPIC_ID, count_sql, w_s, w_e)
             f_err_now = pool.submit(self._tls_query, TLS_ERROR_TOPIC_ID, count_sql, r_s, r_e)
@@ -2237,7 +2238,7 @@ class FastContextCollector:
             with ThreadPoolExecutor(max_workers=len(snippet_tasks)) as pool:
                 futs = [(lbl, pool.submit(self._tls_query, tid, snippet_sql, w_s, w_e)) for lbl, tid in snippet_tasks]
                 for lbl, fut in futs:
-                    rows = fut.result()
+                    rows = fut.result() or []
                     for row in rows[:3]:
                         snippet = _sanitize_error_line(str(row.get("snippet") or ""), 200)
                         if snippet:
@@ -2332,13 +2333,17 @@ class FastContextCollector:
         return "\n".join(sections).strip(), elapsed
 
 
-def _format_tls_counts(rows: list[dict[str, Any]]) -> str:
+def _format_tls_counts(rows: list[dict[str, Any]] | None) -> str:
+    if rows is None:
+        return "查询失败/超时"
     if not rows:
         return "0"
     return ", ".join(f"{r.get('topic')}={r.get('cnt')}" for r in rows[:5])
 
 
-def _format_tls_access(rows: list[dict[str, Any]]) -> str:
+def _format_tls_access(rows: list[dict[str, Any]] | None) -> str:
+    if rows is None:
+        return "查询失败/超时"
     if not rows:
         return "0"
     return ", ".join(f"{r.get('topic')}={r.get('total')}(5xx={r.get('err5xx')})" for r in rows[:5])
@@ -2440,9 +2445,9 @@ def build_diagnosis_prompt(
       - MongoDB：`mongo:instance:{{cpu_percent,mem_percent,disk_percent,connection_percent,ha_flag,node_time_lag_to_primary,op_qps,globalLock_cq_total}}`（`alias`）
       - Kafka：`kafka:normalized:{{consumer_lag,consume_messages_per_second,produce_messages_per_second,cpu_percent,disk_percent,partitions_without_leader,under_replicated_partitions}}`（`alias`, `topic`, `consumergroup`）
       - DTS / TiDB：`dts:failure:{{delay,status}}`、`tidb:{{cpu,pv}}:util`（TiDB PD/存储容量另见数据源 `{TIDB_PROMETHEUS_DATASOURCE_UID}`：`pd_cluster_status`）
-  - **独立监控 Prometheus 数据源（MQ / 阿里云网络 / 日志指标，勿在主库空查）**：
+  - **独立监控 Prometheus 数据源（MQ / 阿里云网络，勿在主库空查）**：
     - **RocketMQ / 阿里云网络 / CDN**：`{CLOUDMONITOR_DATASOURCE_UID}`（`cloudmonitor_databases`）— `AliyunRocketmq_{{ConsumerLagLatencyPerGidTopic,ThrottledSendRequestsPerInstance,ThrottledReceiveRequestsPerInstance,SendDLQMessageCountPerGidTopic}}`（`rocketmq_name="pro"`, `instanceId="{DEFAULT_ROCKETMQ_INSTANCE_ID}"`）、`AliyunVpceip_*`、`AliyunPhysicalconnection_*`、`AliyunCdn_BPS`
-    - **日志派生指标**：`{LOG_METRICS_DATASOURCE_UID}`（`aliyun-sls.pro-jd-sh-service.log-metrics`）— `rocketmq_gid_lack`、`rocketmq_error_counter`、`app_error_count`
+    - **禁止查询**已停用的阿里云 SLS 遗留数据源 `EHpoVN5Ik`（其 Grafana 服务端 RAM 角色已无权限）；应用错误/警告/访问日志一律走下方火山引擎 TLS（`ve volclog`）。
   - **Istio 网关 TLS 数据源 UID**：上海 `{ISTIO_GATEWAY_SH_UID}`、北京 `{ISTIO_GATEWAY_BJ_UID}`
   - **生产 K8s 主集群 / 命名空间**：默认 `{DEFAULT_PROD_CLUSTER}` / `{DEFAULT_PROD_NAMESPACE}`（次集群 `prod-hk`、`prod-jd-golden`、`pro-aliyun-ai` 等；具体以 `cockpit app info` / `cockpit app cluster list` 为准）
   - **Cockpit CLI (`v1.2.2`, 严格只读子命令)**：

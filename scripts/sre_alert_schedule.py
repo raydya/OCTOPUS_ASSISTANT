@@ -378,7 +378,7 @@ def make_definition(
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 15,
-        "ProcessType": "Background",
+        "ProcessType": "Standard",
         "StandardOutPath": str(runtime / "daemon.stdout.log"),
         "StandardErrorPath": str(runtime / "daemon.stderr.log"),
     }

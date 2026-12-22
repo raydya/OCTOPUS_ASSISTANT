@@ -731,6 +731,8 @@ def test_tool_health_prober_detects_broken_and_healthy_tools(tmp_path, monkeypat
         if "ve" in exe:
             return CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"Analysis": True}}), stderr="")
         if "aliyun" in exe:
+            assert "--page-number" in cmd
+            assert cmd[cmd.index("--page-number") + 1] == "1"
             return CompletedProcess(
                 cmd,
                 2,
@@ -1157,8 +1159,10 @@ def test_fast_context_collector_and_prompt_cheat_sheet(tmp_path, monkeypatch):
     )
     assert sm.PROMETHEUS_DATASOURCE_UID in prompt
     assert sm.CLOUDMONITOR_DATASOURCE_UID in prompt
-    assert sm.LOG_METRICS_DATASOURCE_UID in prompt
+    assert "禁止查询" in prompt and "EHpoVN5Ik" in prompt
     assert sm.TIDB_PROMETHEUS_DATASOURCE_UID in prompt
+    assert sm._format_tls_counts(None) == "查询失败/超时"
+    assert sm._format_tls_access(None) == "查询失败/超时"
     assert "不要再调" in prompt
     assert "已预采的一手线上快照" in prompt
     assert "logistics-service-v1" in prompt
