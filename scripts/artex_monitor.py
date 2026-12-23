@@ -218,6 +218,7 @@ GATEWAY_SCANNER_UA_QUERY = (
     "OR waf_trace_id = '-') AS no_waf_cnt, "
     "min(__time__) AS first_ms, max(__time__) AS last_ms, "
     "arbitrary(method) AS sample_method, arbitrary(path) AS sample_path, "
+    "arbitrary(bytes_sent) AS sample_bytes, "
     "arbitrary(request_id) AS sample_request_id, arbitrary(start_time) AS sample_time "
     "GROUP BY 1, 2, 3, 4, 5, 6, 7, 8 "
     "ORDER BY cnt DESC LIMIT 100"
@@ -246,6 +247,7 @@ GATEWAY_EXPLOIT_PATH_QUERY = (
     "min(__time__) AS first_ms, max(__time__) AS last_ms, "
     "arbitrary(split_part(x_forwarded_for, ',', 1)) AS sample_ip, "
     "arbitrary(user_agent) AS sample_ua, arbitrary(path) AS sample_path, "
+    "arbitrary(bytes_sent) AS sample_bytes, "
     "arbitrary(request_id) AS sample_request_id, arbitrary(start_time) AS sample_time "
     "WHERE (user_agent IS NULL OR NOT regexp_like(lower(user_agent), '^(kube-probe|vm_promscrape)')) "
     f"AND regexp_like(lower(path), '{EXPLOIT_PATH_RE2}') "
@@ -261,6 +263,7 @@ TLS_ACCESS_EXPLOIT_PATH_QUERY = (
     "min(requestTime) AS first_t, max(requestTime) AS last_t, "
     "arbitrary(split_part(xForwardedFor, ',', 1)) AS sample_ip, "
     "arbitrary(userAgent) AS sample_ua, arbitrary(path) AS sample_path, "
+    "arbitrary(responseCode) AS sample_response_code, "
     "arbitrary(trace) AS sample_trace, arbitrary(requestId) AS sample_request_id, "
     "arbitrary(requestTime) AS sample_time "
     "WHERE (userAgent IS NULL OR NOT regexp_like(lower(userAgent), '^(kube-probe|vm_promscrape)')) "
@@ -409,7 +412,36 @@ PAY_CHANNEL_LABELS = {
 }
 
 SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-SEVERITY_BADGE = {"critical": "🔴 高危", "high": "🟠 中高", "medium": "🟡 中危", "low": "⚪ 侦察"}
+SEVERITY_BADGE = {"critical": "🔴 高危", "high": "🟠 中高", "medium": "🟡 中危", "low": "⚪ 低危"}
+APP_REJECT_CODES = frozenset({"400", "401", "403", "404", "405"})
+CRITICAL_EXPLOIT_CATEGORIES = frozenset(
+    {
+        "ARTEX 渗透",
+        "路径穿越/编码绕过",
+        "注入/RCE/敏感读取",
+        "Actuator/监控敏感端点",
+        "敏感文件/代码泄露",
+    }
+)
+FRONTEND_NAMESPACES = frozenset({"js-service", "fe-service", "frontend"})
+FRONTEND_SERVICE_NAMES = frozenset({"enterprise-website", "official-pc", "pay-h5", "m-nginx"})
+FRONTEND_SERVICE_SUFFIXES = ("-h5", "-pc", "-web", "-nginx", "-fe", "-frontend")
+BARE_IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$")
+SAFE_AUTHORITY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+VERDICT_RANK = {
+    "confirmed_risk": 5,
+    "need_check": 4,
+    "app_rejected": 2,
+    "spa_fallback": 1,
+    "gw_blocked": 1,
+}
+VERDICT_BADGE_MAP = {
+    "confirmed_risk": ("有穿透·查泄露", "red"),
+    "need_check": ("200·待确认", "orange"),
+    "spa_fallback": ("无穿透·SPA兜底", "green"),
+    "app_rejected": ("无穿透·应用拦截", "green"),
+    "gw_blocked": ("无穿透·网关拦截", "green"),
+}
 PAY_ANOMALY_RANK = {
     "path_traversal": 5,
     "forged_post": 4,
@@ -646,6 +678,359 @@ def _service_short_name(upstream_service: str) -> str:
     if " (" in text and text.endswith(")"):
         return text.split(" (", 1)[0].strip()
     return text
+
+
+def _extract_upstream_namespace(upstream_cluster: str) -> str:
+    text = _clean_text(upstream_cluster, "-")
+    if text == "-":
+        return ""
+    parts = text.split("|")
+    fqdn = parts[-1] if len(parts) >= 4 else text
+    if ".svc.cluster.local" in fqdn:
+        short = fqdn.split(".svc.cluster.local", 1)[0]
+        segs = short.split(".")
+        if len(segs) >= 2:
+            return segs[1].strip().lower()
+    return ""
+
+
+def _is_bare_ip_target(service: str, authorities: list[str]) -> bool:
+    if BARE_IP_RE.fullmatch(service):
+        return True
+    if service == "unknown" and authorities:
+        return all(BARE_IP_RE.fullmatch(a) for a in authorities)
+    return False
+
+
+def _is_oss_target(service: str, authorities: list[str], upstream_clusters: list[str]) -> bool:
+    if ".oss-" in service.lower():
+        return True
+    if any(".oss-" in a.lower() for a in authorities):
+        return True
+    return any(".oss-" in u.lower() for u in upstream_clusters)
+
+
+def _is_spa_frontend_target(
+    service: str,
+    namespaces: list[str],
+    gw_apps: list[str],
+    app_hits: int,
+) -> bool:
+    ns_set = {n.lower() for n in namespaces if n}
+    if ns_set:
+        return ns_set.issubset(FRONTEND_NAMESPACES)
+    if app_hits > 0:
+        return False
+    svc_l = service.lower()
+    if svc_l in FRONTEND_SERVICE_NAMES or svc_l.endswith(FRONTEND_SERVICE_SUFFIXES):
+        return True
+    gw_set = {g.lower() for g in gw_apps if g and g != "-"}
+    return bool(gw_set) and gw_set.issubset({"fe-gateway"})
+
+
+def assess_service_risk(
+    item: dict[str, Any],
+    spa_baselines: dict[str, set[int]] | None = None,
+) -> dict[str, Any]:
+    """Derive a forensic penetration & data-leak verdict for an external scanned service."""
+    baselines = spa_baselines or {}
+    cats = list(item.get("categories") or [])
+    cat_set = set(cats)
+    has_critical_cat = bool(cat_set & CRITICAL_EXPLOIT_CATEGORIES)
+    has_traversal = "路径穿越/编码绕过" in cat_set
+    has_sensitive_file = "敏感文件/代码泄露" in cat_set
+    has_artex = "ARTEX 渗透" in cat_set
+
+    app_hits = _int(item.get("app_hits"))
+    gw_hits = _int(item.get("gw_hits"))
+    real_app_200 = _int(item.get("real_app_200_hits"))
+    app_rejected = _int(item.get("app_rejected_hits"))
+    gw_biz_rejected = _int(item.get("gw_business_rejected_hits"))
+    eff_gw_200 = _int(item.get("effective_gw_200_hits"))
+    routed_hits = _int(item.get("routed_hits"))
+    gw_200_bytes: dict[int, int] = item.get("gw_200_bytes") or {}
+    gw_200_paths: set[str] = set(item.get("gw_200_paths") or ())
+    gw_200_distinct_paths = len(gw_200_paths)
+    reject_codes: dict[str, int] = item.get("reject_codes") or {}
+    namespaces = list(item.get("namespaces") or [])
+    gw_apps = list(item.get("gw_apps") or [])
+    upstream_clusters = list(item.get("upstream_clusters") or [])
+    authorities = list(item.get("authorities") or [])
+    service = _clean_text(item.get("service"), "unknown")
+
+    is_bare_ip = _is_bare_ip_target(service, authorities)
+    is_oss = _is_oss_target(service, authorities, upstream_clusters)
+    is_spa_fe = _is_spa_frontend_target(service, namespaces, gw_apps, app_hits)
+
+    baseline_sizes: set[int] = set()
+    for auth in authorities:
+        baseline_sizes |= baselines.get(auth.lower(), set())
+    if service.lower() in baselines:
+        baseline_sizes |= baselines[service.lower()]
+
+    observed_sizes = {sz for sz in gw_200_bytes if sz > 0}
+    matched_sizes = sorted(observed_sizes & baseline_sizes)
+    all_200_match_baseline = bool(observed_sizes) and observed_sizes.issubset(baseline_sizes)
+    uniform_catchall = len(observed_sizes) == 1 and gw_200_distinct_paths >= 2
+
+    reject_summary = (
+        "/".join(list(reject_codes.keys())[:3])
+        or "/".join(f"HTTP {c}" for c in list((item.get("http_codes") or {}).keys())[:3])
+        or "非200"
+    )
+    crit_cats_str = "、".join(c for c in cats if c in CRITICAL_EXPLOIT_CATEGORIES) or (cats[0] if cats else "高危探测")
+    primary_cat = cats[0] if cats else "外部探测"
+
+    # 1. Real backend application returned effective HTTP 200
+    if real_app_200 > 0:
+        if has_critical_cat:
+            verdict_code = "confirmed_risk"
+            severity = "critical"
+            real_penetration = True
+            leak_risk = "高风险"
+            reason = (
+                f"应用层 TLS 实返有效 HTTP 200（{real_app_200} 次）且命中{crit_cats_str}，"
+                "存在真实穿透及数据泄露风险，需立即排查接口鉴权与响应内容"
+            )
+        else:
+            verdict_code = "need_check"
+            severity = "high"
+            real_penetration = True
+            leak_risk = "待确认"
+            reason = (
+                f"应用层 TLS 实返 HTTP 200（{real_app_200} 次，{primary_cat}），"
+                "请求已达后端应用，需确认是否暴露接口文档或业务数据"
+            )
+    # 2. Cross-layer verified application rejection (401/403/404/405 or business responseCode 4xx)
+    elif app_hits > 0 and eff_gw_200 <= app_rejected:
+        verdict_code = "app_rejected"
+        severity = "medium" if (has_traversal or has_artex) else "low"
+        real_penetration = False
+        leak_risk = "无泄露风险"
+        reason = f"请求虽触达应用层但已被拒返（{reject_summary}），无有效 200 穿透，无数据泄露风险"
+    # 3. Zero effective HTTP 200 anywhere
+    elif eff_gw_200 == 0:
+        if gw_biz_rejected > 0:
+            verdict_code = "app_rejected"
+            severity = "medium" if (has_traversal or has_artex) else "low"
+            real_penetration = False
+            leak_risk = "无泄露风险"
+            reason = f"上游/应用层已返业务拒绝码（{reject_summary}），无有效 200 穿透，无数据泄露风险"
+        elif is_bare_ip and routed_hits == 0:
+            verdict_code = "gw_blocked"
+            severity = "low"
+            real_penetration = False
+            leak_risk = "无泄露风险"
+            reason = f"裸 IP 未命中任何业务路由，网关直返 {reject_summary}（后端 TLS 0 条），无真实穿透，无数据泄露风险"
+        else:
+            verdict_code = "gw_blocked"
+            is_big_burst = _int(item.get("max_burst_paths")) >= 200 or gw_hits >= 500
+            severity = "medium" if (is_big_burst or has_artex) else "low"
+            real_penetration = False
+            leak_risk = "无泄露风险"
+            burst_note = "（高频爆破建议关注网关限流）" if is_big_burst else ""
+            reason = f"网关层已拦截（{reject_summary}，后端 TLS 0 条），无真实穿透，无数据泄露风险{burst_note}"
+    # 4. Frontend SPA / OSS static catch-all returning index.html with 0 backend app hits
+    elif (
+        (is_spa_fe or is_oss)
+        and app_hits == 0
+        and not has_traversal
+        and not has_artex
+        and not (is_oss and has_sensitive_file and not all_200_match_baseline and not uniform_catchall)
+    ):
+        verdict_code = "spa_fallback"
+        severity = "low"
+        real_penetration = False
+        leak_risk = "无泄露风险"
+        if is_oss:
+            host_desc = "OSS 静态前端"
+        elif set(n.lower() for n in namespaces) & FRONTEND_NAMESPACES:
+            host_desc = "js-service 前端"
+        else:
+            host_desc = "前端 SPA"
+        if matched_sizes:
+            sz_txt = "/".join(f"{s:,}B" for s in matched_sizes[:2])
+            reason = f"{host_desc} SPA 兜底（200 响应 {sz_txt} 与首页一致，后端 TLS 0 条），无真实穿透，无数据泄露风险"
+        elif uniform_catchall:
+            only_sz = next(iter(observed_sizes))
+            reason = (
+                f"{host_desc} SPA 兜底（{gw_200_distinct_paths} 个探测路径均返固定 {only_sz:,}B，后端 TLS 0 条），"
+                "无真实穿透，无数据泄露风险"
+            )
+        else:
+            reason = f"{host_desc}静态路由兜底（后端 TLS 0 条，无后端应用处理），无真实穿透，无数据泄露风险"
+    # 5. Passive internet recon hitting only root/robots/favicon (no exploit paths, 0 app hits)
+    elif (
+        cat_set == {"互联网资产侦察"}
+        and app_hits == 0
+        and gw_200_paths
+        and gw_200_paths.issubset({"/", "/index.html", "/robots.txt", "/favicon.ico"})
+    ):
+        verdict_code = "gw_blocked"
+        severity = "low"
+        real_penetration = False
+        leak_risk = "无泄露风险"
+        reason = "互联网资产侦察仅探测根路径/公开静态入口（后端 TLS 0 条），无敏感接口穿透及数据泄露风险"
+    # 6. Unverified gateway HTTP 200 on non-frontend / backend target (or unverified OSS secret file)
+    else:
+        if has_critical_cat and not is_oss:
+            verdict_code = "confirmed_risk"
+            severity = "critical"
+            real_penetration = True
+            leak_risk = "高风险"
+            reason = (
+                f"网关返有效 HTTP 200（{eff_gw_200} 次）且命中高危类型（{crit_cats_str}），"
+                "疑似穿透后端，存在数据泄露风险，需立即排查"
+            )
+        else:
+            verdict_code = "need_check"
+            severity = "high"
+            real_penetration = True
+            leak_risk = "待确认"
+            reason = (
+                f"网关返有效 HTTP 200（{eff_gw_200} 次，{primary_cat}），"
+                "未确认为 SPA 兜底，需核查响应体确认有无信息泄露"
+            )
+
+    verdict_tag, verdict_color = VERDICT_BADGE_MAP[verdict_code]
+    return {
+        "verdict_code": verdict_code,
+        "verdict_tag": verdict_tag,
+        "verdict_color": verdict_color,
+        "real_penetration": real_penetration,
+        "leak_risk": leak_risk,
+        "verdict_reason": reason,
+        "severity": severity,
+    }
+
+
+def assess_pay_attack_group_verdict(grp: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Derive a forensic penetration & data-leak verdict for a pay-service callback anomaly group."""
+    atype = grp["anomaly_type"]
+    eff_app_200 = sum(
+        ev["hit_count"]
+        for ev in events
+        if ev["layer"] == "app" and ev["http_code"] == "200" and ev["business_code"] not in APP_REJECT_CODES
+    )
+    eff_gw_200 = sum(
+        ev["hit_count"]
+        for ev in events
+        if ev["layer"] == "gateway"
+        and ev["http_code"] == "200"
+        and ev["business_code"] not in APP_REJECT_CODES
+        and ev["business_code"] != "500"
+    )
+    reached_app = any(ev["layer"] == "app" for ev in events)
+    code_pairs = Counter()
+    for ev in events:
+        if ev["business_code"] not in {"-", ""}:
+            code_pairs[f"HTTP {ev['http_code']}/业务{ev['business_code']}"] += ev["hit_count"]
+        else:
+            code_pairs[f"HTTP {ev['http_code']}"] += ev["hit_count"]
+    code_summary = "、".join(c for c, _ in code_pairs.most_common(3)) or "非200"
+
+    if atype == "path_traversal":
+        if eff_app_200 > 0 or eff_gw_200 > 0:
+            return {
+                "verdict_code": "confirmed_risk",
+                "verdict_tag": "有穿透·查泄露",
+                "verdict_color": "red",
+                "real_penetration": True,
+                "leak_risk": "高风险",
+                "verdict_reason": (
+                    f"路径穿越已穿透至 pay-service 并返有效 HTTP 200（应用 {eff_app_200} / 网关 {eff_gw_200}），"
+                    "存在越权调用内部接口及数据泄露风险，需立即封堵并核查响应"
+                ),
+                "severity": "critical",
+            }
+        if reached_app or any(ev["http_code"] == "500" for ev in events):
+            return {
+                "verdict_code": "need_check",
+                "verdict_tag": "有穿透·已报错",
+                "verdict_color": "orange",
+                "real_penetration": True,
+                "leak_risk": "待确认",
+                "verdict_reason": (
+                    f"路径穿越穿透网关但未返有效 200（{code_summary}），"
+                    "暂未见 200 数据外泄，仍需尽快封堵网关路径规范化绕过"
+                ),
+                "severity": "high",
+            }
+        return {
+            "verdict_code": "gw_blocked",
+            "verdict_tag": "无穿透·网关拦截",
+            "verdict_color": "green",
+            "real_penetration": False,
+            "leak_risk": "无泄露风险",
+            "verdict_reason": f"路径穿越在网关层被拦截（{code_summary}），未到达 pay-service，无数据泄露风险",
+            "severity": "medium",
+        }
+
+    if atype == "forged_post":
+        if eff_app_200 > 0 or eff_gw_200 > 0:
+            return {
+                "verdict_code": "confirmed_risk",
+                "verdict_tag": "有穿透·查伪造",
+                "verdict_color": "red",
+                "real_penetration": True,
+                "leak_risk": "高风险",
+                "verdict_reason": (
+                    f"异常来源 POST 回调返回有效 HTTP 200（{code_summary}），"
+                    "需立即核查渠道验签逻辑及是否存在伪造回调/数据泄露风险"
+                ),
+                "severity": "critical",
+            }
+        return {
+            "verdict_code": "app_rejected",
+            "verdict_tag": "无穿透·应用拦截",
+            "verdict_color": "green",
+            "real_penetration": False,
+            "leak_risk": "无泄露风险",
+            "verdict_reason": f"异常来源 POST 回调均已被拦截/拒返（{code_summary}），无真实穿透及泄露风险",
+            "severity": "low",
+        }
+
+    if atype in {"non_post_probe", "deprecated_or_fuzz"}:
+        if eff_app_200 > 0 or eff_gw_200 > 0:
+            return {
+                "verdict_code": "need_check",
+                "verdict_tag": "200·待确认",
+                "verdict_color": "orange",
+                "real_penetration": True,
+                "leak_risk": "待确认",
+                "verdict_reason": f"异常回调探测返回有效 HTTP 200（{code_summary}），需核查响应内容确认有无信息泄露",
+                "severity": "high",
+            }
+        return {
+            "verdict_code": "app_rejected",
+            "verdict_tag": "无穿透·应用拦截",
+            "verdict_color": "green",
+            "real_penetration": False,
+            "leak_risk": "无泄露风险",
+            "verdict_reason": f"回调接口仅接受合法 POST，探测请求均已拒返（{code_summary}），无真实穿透，无数据泄露风险",
+            "severity": "low",
+        }
+
+    # gateway_probe (/pay-service/* non-notify paths)
+    if eff_app_200 > 0 or eff_gw_200 > 0:
+        return {
+            "verdict_code": "need_check",
+            "verdict_tag": "200·待确认",
+            "verdict_color": "orange",
+            "real_penetration": True,
+            "leak_risk": "待确认",
+            "verdict_reason": f"非回调路径 /pay-service/* 探测返回 HTTP 200（{code_summary}），需核查公网暴露面",
+            "severity": "high",
+        }
+    return {
+        "verdict_code": "gw_blocked",
+        "verdict_tag": "无穿透·网关拦截",
+        "verdict_color": "green",
+        "real_penetration": False,
+        "leak_risk": "无泄露风险",
+        "verdict_reason": f"非回调路径在网关层已拦截（{code_summary}），未到达 pay-service，无真实穿透及泄露风险",
+        "severity": "low",
+    }
 
 
 def _is_internal_host(host: str, xff: str) -> bool:
@@ -1209,6 +1594,71 @@ def _collect_gateway_source(
     }
 
 
+def _fetch_spa_homepage_baselines(
+    grafana_client: GrafanaGatewayClient | None,
+    sources: dict[str, dict[str, Any]],
+    window: ScanWindow,
+) -> dict[str, set[int]]:
+    """Fetch homepage (`/` or `/index.html`) HTTP 200 byte sizes for candidate SPA/OSS hosts.
+
+    Runs at most one lightweight batched query per Istio gateway cluster and falls back
+    silently on any error so baseline enrichment never interrupts scanning.
+    """
+    if grafana_client is None:
+        return {}
+
+    candidates_by_uid: dict[str, set[str]] = {}
+    for source_key, _source_label, uid in ISTIO_GATEWAY_SOURCES:
+        src = sources.get(source_key, {})
+        if not src.get("ok"):
+            continue
+        for list_key in ("scanner_ua_rows", "exploit_path_rows"):
+            for row in src.get(list_key, []):
+                if _clean_text(row.get("response_code")) != "200":
+                    continue
+                auth = _clean_text(row.get("authority"), "")
+                if not auth or BARE_IP_RE.fullmatch(auth) or not SAFE_AUTHORITY_RE.fullmatch(auth):
+                    continue
+                upstream = _clean_text(row.get("upstream_cluster"), "")
+                gw_app = _clean_text(row.get("app"), "").lower()
+                ns = _extract_upstream_namespace(upstream)
+                svc = _service_short_name(parse_upstream_service(upstream)).lower()
+                is_candidate = (
+                    ns in FRONTEND_NAMESPACES
+                    or ".oss-" in auth.lower()
+                    or ".oss-" in upstream.lower()
+                    or gw_app == "fe-gateway"
+                    or svc in FRONTEND_SERVICE_NAMES
+                    or svc.endswith(FRONTEND_SERVICE_SUFFIXES)
+                )
+                if is_candidate:
+                    candidates_by_uid.setdefault(uid, set()).add(auth)
+
+    baselines: dict[str, set[int]] = {}
+    for uid, auths in candidates_by_uid.items():
+        auth_list = sorted(auths)[:15]
+        if not auth_list:
+            continue
+        or_clause = " OR ".join(f'authority: "{a}"' for a in auth_list)
+        sql = (
+            f"({or_clause}) AND response_code: 200 | "
+            "SELECT authority, bytes_sent, count(*) AS cnt "
+            "WHERE split_part(path, '?', 1) IN ('/', '/index.html') "
+            "GROUP BY 1, 2 "
+            "ORDER BY cnt DESC LIMIT 60"
+        )
+        try:
+            rows = grafana_client.query(uid, sql, window)
+        except ScanError:
+            continue
+        for row in rows:
+            auth = _clean_text(row.get("authority"), "").lower()
+            size = _int(row.get("bytes_sent"), 0)
+            if auth and size > 0:
+                baselines.setdefault(auth, set()).add(size)
+    return baselines
+
+
 def collect_scan_data(
     window: ScanWindow,
     *,
@@ -1234,7 +1684,8 @@ def collect_scan_data(
         for source_key, fut in gw_futs.items():
             sources[source_key] = fut.result()
 
-    return analyze_scan(window, sources)
+    spa_baselines = _fetch_spa_homepage_baselines(grafana_client, sources, window)
+    return analyze_scan(window, sources, spa_baselines=spa_baselines)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,16 +1695,11 @@ def _analyze_all_service_threats(
     sources: dict[str, dict[str, Any]],
     artex_gw_routes: list[dict[str, Any]],
     artex_app_routes: list[dict[str, Any]],
+    spa_baselines: dict[str, set[int]] | None = None,
 ) -> dict[str, Any]:
-    # Learn authority -> canonical service name mapping from rows that carry both
+    # Learn authority -> canonical service name mapping (prefer K8s upstream_cluster, then TLS topic)
     authority_to_service: dict[str, str] = {"3rdgate.aihuishou.com": "pay-service"}
     access_src = sources.get("tls_access", {})
-    for list_key in ("rows", "scanner_ua_rows", "exploit_path_rows", "pay_summary_rows"):
-        for row in access_src.get(list_key, []):
-            host = _clean_text(row.get("host"), "")
-            topic = _clean_text(row.get("topic"), "")
-            if host and topic and ".svc.cluster.local" not in host:
-                authority_to_service.setdefault(host.lower(), topic)
     for source_key, _, _ in ISTIO_GATEWAY_SOURCES:
         src = sources.get(source_key, {})
         for list_key in ("rows", "scanner_ua_rows", "exploit_path_rows", "burst_4xx_rows", "pay_notify_rows"):
@@ -1262,16 +1708,30 @@ def _analyze_all_service_threats(
                 svc = _service_short_name(parse_upstream_service(str(row.get("upstream_cluster") or "")))
                 if auth and svc != "-":
                     authority_to_service.setdefault(auth.lower(), svc)
+    for list_key in ("rows", "scanner_ua_rows", "exploit_path_rows", "pay_summary_rows"):
+        for row in access_src.get(list_key, []):
+            host = _clean_text(row.get("host"), "")
+            topic = _clean_text(row.get("topic"), "")
+            if host and topic and ".svc.cluster.local" not in host:
+                authority_to_service.setdefault(host.lower(), topic)
 
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _resolve_target(service: str, authority: str) -> str:
         svc_clean = _clean_text(service, "-")
         auth_clean = _clean_text(authority, "-")
+        mapped = authority_to_service.get(auth_clean.lower()) if auth_clean != "-" else None
         if svc_clean != "-":
+            # Unify K8s service name vs TLS topic name on the same public authority (e.g. ahs-xiaomi vs ahs-xiaomi-service)
+            if mapped and mapped != svc_clean and (
+                mapped == f"{svc_clean}-service" or svc_clean == f"{mapped}-service"
+            ):
+                return mapped
             return svc_clean
+        if mapped:
+            return mapped
         if auth_clean != "-":
-            return authority_to_service.get(auth_clean.lower(), auth_clean)
+            return auth_clean
         return "unknown"
 
     def _record(
@@ -1286,6 +1746,11 @@ def _analyze_all_service_threats(
         hits: int,
         no_waf: int = 0,
         http_code: str = "-",
+        business_code: str = "-",
+        gw_app: str = "",
+        route_name: str = "",
+        upstream_cluster: str = "",
+        bytes_sent: int = 0,
         method: str = "-",
         path: str = "-",
         source_ip: str = "-",
@@ -1310,6 +1775,18 @@ def _analyze_all_service_threats(
                 "gw_hits": 0,
                 "app_hits": 0,
                 "http_200_hits": 0,
+                "effective_gw_200_hits": 0,
+                "gw_business_rejected_hits": 0,
+                "real_app_200_hits": 0,
+                "app_rejected_hits": 0,
+                "routed_hits": 0,
+                "unrouted_hits": 0,
+                "namespaces": set(),
+                "gw_apps": set(),
+                "upstream_clusters": set(),
+                "gw_200_bytes": Counter(),
+                "gw_200_paths": set(),
+                "reject_codes": Counter(),
                 "no_waf_hits": 0,
                 "source_ips": Counter(),
                 "uniq_ip_estimate": 0,
@@ -1328,11 +1805,48 @@ def _analyze_all_service_threats(
         bucket["categories"][category] += hits
         if SEVERITY_RANK.get(severity, 0) > SEVERITY_RANK.get(bucket["severity"], 0):
             bucket["severity"] = severity
+        gw_app_clean = _clean_text(gw_app, "")
+        if gw_app_clean:
+            bucket["gw_apps"].add(gw_app_clean)
+        uc_clean = _clean_text(upstream_cluster, "")
+        if uc_clean:
+            bucket["upstream_clusters"].add(uc_clean)
+            ns = _extract_upstream_namespace(uc_clean)
+            if ns:
+                bucket["namespaces"].add(ns)
+        rn_clean = _clean_text(route_name, "")
+        biz_clean = _clean_text(business_code, "-")
         if layer == "gateway":
             bucket["gw_hits"] += hits
             bucket["no_waf_hits"] += no_waf
+            if rn_clean or uc_clean:
+                bucket["routed_hits"] += hits
+            else:
+                bucket["unrouted_hits"] += hits
+            if http_code == "200":
+                if biz_clean in APP_REJECT_CODES:
+                    bucket["gw_business_rejected_hits"] += hits
+                    bucket["reject_codes"][f"业务{biz_clean}"] += hits
+                else:
+                    bucket["effective_gw_200_hits"] += hits
+                    if bytes_sent > 0:
+                        bucket["gw_200_bytes"][bytes_sent] += hits
+                    if path and path != "-":
+                        bucket["gw_200_paths"].add(path.split("?", 1)[0])
+            elif http_code != "-":
+                bucket["reject_codes"][f"HTTP {http_code}"] += hits
         else:
             bucket["app_hits"] += hits
+            if http_code == "200":
+                if biz_clean in APP_REJECT_CODES:
+                    bucket["app_rejected_hits"] += hits
+                    bucket["reject_codes"][f"业务{biz_clean}"] += hits
+                else:
+                    bucket["real_app_200_hits"] += hits
+            else:
+                bucket["app_rejected_hits"] += hits
+                if http_code != "-":
+                    bucket["reject_codes"][f"HTTP {http_code}"] += hits
         if http_code == "200":
             bucket["http_200_hits"] += hits
         if http_code != "-":
@@ -1361,6 +1875,7 @@ def _analyze_all_service_threats(
             "method": method,
             "path": path,
             "http_code": http_code,
+            "business_code": biz_clean,
             "source_ip": source_ip,
             "user_agent": user_agent,
             "ref_id": sample_ref,
@@ -1395,6 +1910,10 @@ def _analyze_all_service_threats(
             hits=route["hit_count"],
             no_waf=route["no_waf_count"],
             http_code=sample.get("response_code", "-"),
+            business_code=sample.get("status_code", "-"),
+            gw_app=route.get("gateway_app", ""),
+            route_name=route.get("route_name", ""),
+            upstream_cluster=route.get("upstream_cluster", ""),
             method=sample.get("method", "-"),
             path=sample.get("path", "-"),
             source_ip=_first_ip(sample.get("source_ip")),
@@ -1415,6 +1934,7 @@ def _analyze_all_service_threats(
             severity="critical",
             hits=route["hit_count"],
             http_code=sample.get("http_code", "-"),
+            business_code=sample.get("response_code", "-"),
             method=sample.get("method", "-"),
             path=sample.get("path", "-"),
             source_ip=_first_ip(sample.get("source_ip")),
@@ -1436,7 +1956,8 @@ def _analyze_all_service_threats(
             if "artex" in ua.lower() or not is_genuine_scanner_ua(ua):
                 continue
             auth = _clean_text(row.get("authority"))
-            svc = _service_short_name(parse_upstream_service(str(row.get("upstream_cluster") or "")))
+            raw_uc = _clean_text(row.get("upstream_cluster"), "")
+            svc = _service_short_name(parse_upstream_service(raw_uc))
             target = _resolve_target(svc, auth)
             actor_type = "internal_test" if _is_internal_security_test(ua) else "external"
             cat, sev = _classify_scanner_ua(ua)
@@ -1456,6 +1977,11 @@ def _analyze_all_service_threats(
                 hits=cnt,
                 no_waf=_int(row.get("no_waf_cnt")),
                 http_code=rc,
+                business_code=_clean_text(row.get("status_code")),
+                gw_app=_clean_text(row.get("app"), ""),
+                route_name=_clean_text(row.get("route_name"), ""),
+                upstream_cluster=raw_uc,
+                bytes_sent=_int(row.get("sample_bytes"), 0),
                 method=_clean_text(row.get("sample_method")),
                 path=sp,
                 source_ip=_first_ip(row.get("client_ip") or row.get("x_forwarded_for")),
@@ -1471,7 +1997,8 @@ def _analyze_all_service_threats(
                 continue
             ua = _clean_text(row.get("sample_ua"))
             auth = _clean_text(row.get("authority"))
-            svc = _service_short_name(parse_upstream_service(str(row.get("upstream_cluster") or "")))
+            raw_uc = _clean_text(row.get("upstream_cluster"), "")
+            svc = _service_short_name(parse_upstream_service(raw_uc))
             target = _resolve_target(svc, auth)
             actor_type = "internal_test" if _is_internal_security_test(ua) else "external"
             rc = _clean_text(row.get("response_code"))
@@ -1490,6 +2017,11 @@ def _analyze_all_service_threats(
                 hits=cnt,
                 no_waf=_int(row.get("no_waf_cnt")),
                 http_code=rc,
+                business_code=_clean_text(row.get("status_code")),
+                gw_app=_clean_text(row.get("app"), ""),
+                route_name=_clean_text(row.get("route_name"), ""),
+                upstream_cluster=raw_uc,
+                bytes_sent=_int(row.get("sample_bytes"), 0),
                 method=_clean_text(row.get("method")),
                 path=sp,
                 source_ip=_first_ip(row.get("sample_ip")),
@@ -1507,7 +2039,8 @@ def _analyze_all_service_threats(
                 continue
             ua = _clean_text(row.get("sample_ua"))
             auth = _clean_text(row.get("authority"))
-            svc = _service_short_name(parse_upstream_service(str(row.get("upstream_cluster") or "")))
+            raw_uc = _clean_text(row.get("upstream_cluster"), "")
+            svc = _service_short_name(parse_upstream_service(raw_uc))
             target = _resolve_target(svc, auth)
             actor_type = "internal_test" if _is_internal_security_test(ua) else "external"
             sev = "high" if (cnt >= 500 or uniq_paths >= 200) else "medium"
@@ -1524,6 +2057,8 @@ def _analyze_all_service_threats(
                 hits=cnt,
                 no_waf=_int(row.get("no_waf_cnt")),
                 http_code=_clean_text(row.get("response_code")),
+                gw_app=_clean_text(row.get("app"), ""),
+                upstream_cluster=raw_uc,
                 method="GET",
                 path=_clean_text(row.get("sample_path")),
                 source_ip=_first_ip(row.get("client_ip")),
@@ -1557,6 +2092,7 @@ def _analyze_all_service_threats(
             severity=sev,
             hits=cnt,
             http_code=_clean_text(row.get("httpCode")),
+            business_code=_clean_text(row.get("sample_response_code")),
             method=_clean_text(row.get("httpMethod")),
             path=_clean_text(row.get("sample_path")),
             source_ip=_first_ip(row.get("client_ip") or row.get("xForwardedFor")),
@@ -1573,11 +2109,21 @@ def _analyze_all_service_threats(
         ua = _clean_text(row.get("sample_ua"))
         topic = _clean_text(row.get("topic"))
         host = _clean_text(row.get("host"))
-        target = _resolve_target(topic, host)
-        actor_type = "internal_test" if _is_internal_security_test(ua) else "external"
+        sample_ip = _first_ip(row.get("sample_ip"))
         code = _clean_text(row.get("httpCode"))
         sp = _clean_text(row.get("sample_path") or row.get("base_path"))
         cat, sev = classify_exploit_path(sp, http_code=code)
+        # Skip internal pod-to-pod OpenAPI/Swagger fetches (no external IP, cluster-local host)
+        if (
+            ".svc.cluster.local" in host
+            and sample_ip == "-"
+            and cat == "文档/控制台/组件探测"
+            and any(k in sp.lower() for k in ("swagger", "api-docs"))
+            and not _is_internal_security_test(ua)
+        ):
+            continue
+        target = _resolve_target(topic, host)
+        actor_type = "internal_test" if _is_internal_security_test(ua) else "external"
         if actor_type == "internal_test" and sev == "critical":
             sev = "high"
         _record(
@@ -1590,6 +2136,7 @@ def _analyze_all_service_threats(
             severity=sev,
             hits=cnt,
             http_code=code,
+            business_code=_clean_text(row.get("sample_response_code")),
             method=_clean_text(row.get("httpMethod")),
             path=sp,
             source_ip=_first_ip(row.get("sample_ip")),
@@ -1620,53 +2167,94 @@ def _analyze_all_service_threats(
                 {"method": m, "path": p, "http_code": c, "hit_count": n}
                 for (m, p, c), n in b["top_paths"].most_common(6)
             ]
-            items.append(
-                {
-                    "service": b["service"],
-                    "authorities": [a for a, _ in b["authorities"].most_common(5)],
-                    "clusters": sorted(b["clusters"]),
-                    "severity": b["severity"],
-                    "categories": [cat for cat, _ in b["categories"].most_common()],
-                    "category_counts": dict(b["categories"].most_common()),
-                    "gw_hits": gw_hits,
-                    "app_hits": app_hits,
-                    "total_hits": gw_hits + app_hits,
-                    "http_200_hits": b["http_200_hits"],
-                    "no_waf_hits": no_waf,
-                    "waf_status": waf_status,
-                    "max_burst_paths": b["max_burst_paths"],
-                    "uniq_ip_count": max(len(b["source_ips"]), b["uniq_ip_estimate"]),
-                    "source_ips": [ip for ip, _ in b["source_ips"].most_common(8)],
-                    "user_agents": [ua for ua, _ in b["user_agents"].most_common(5)],
-                    "http_codes": dict(b["http_codes"].most_common(6)),
-                    "first_at": b["first_at"] or "-",
-                    "last_at": b["last_at"] or "-",
-                    "top_paths": top_paths,
-                    "samples": b["samples"],
-                }
+            item: dict[str, Any] = {
+                "service": b["service"],
+                "authorities": [a for a, _ in b["authorities"].most_common(5)],
+                "clusters": sorted(b["clusters"]),
+                "namespaces": sorted(b["namespaces"]),
+                "gw_apps": sorted(b["gw_apps"]),
+                "severity": b["severity"],
+                "categories": [cat for cat, _ in b["categories"].most_common()],
+                "category_counts": dict(b["categories"].most_common()),
+                "gw_hits": gw_hits,
+                "app_hits": app_hits,
+                "total_hits": gw_hits + app_hits,
+                "http_200_hits": b["http_200_hits"],
+                "effective_gw_200_hits": b["effective_gw_200_hits"],
+                "real_app_200_hits": b["real_app_200_hits"],
+                "app_rejected_hits": b["app_rejected_hits"],
+                "no_waf_hits": no_waf,
+                "waf_status": waf_status,
+                "max_burst_paths": b["max_burst_paths"],
+                "uniq_ip_count": max(len(b["source_ips"]), b["uniq_ip_estimate"]),
+                "source_ips": [ip for ip, _ in b["source_ips"].most_common(8)],
+                "user_agents": [ua for ua, _ in b["user_agents"].most_common(5)],
+                "http_codes": dict(b["http_codes"].most_common(6)),
+                "first_at": b["first_at"] or "-",
+                "last_at": b["last_at"] or "-",
+                "top_paths": top_paths,
+                "samples": b["samples"],
+            }
+            if actor_filter == "external":
+                verdict = assess_service_risk(
+                    {
+                        **item,
+                        "upstream_clusters": sorted(b["upstream_clusters"]),
+                        "routed_hits": b["routed_hits"],
+                        "unrouted_hits": b["unrouted_hits"],
+                        "gw_business_rejected_hits": b["gw_business_rejected_hits"],
+                        "gw_200_bytes": dict(b["gw_200_bytes"]),
+                        "gw_200_paths": sorted(b["gw_200_paths"]),
+                        "reject_codes": dict(b["reject_codes"].most_common(5)),
+                    },
+                    spa_baselines=spa_baselines,
+                )
+                item.update(verdict)
+            items.append(item)
+        if actor_filter == "external":
+            items.sort(
+                key=lambda x: (
+                    VERDICT_RANK.get(x.get("verdict_code", ""), 0),
+                    SEVERITY_RANK.get(x["severity"], 0),
+                    x["real_app_200_hits"] > 0,
+                    x["http_200_hits"] > 0,
+                    x["total_hits"],
+                ),
+                reverse=True,
             )
-        items.sort(
-            key=lambda x: (
-                SEVERITY_RANK.get(x["severity"], 0),
-                x["http_200_hits"] > 0,
-                x["total_hits"],
-            ),
-            reverse=True,
-        )
+        else:
+            items.sort(
+                key=lambda x: (
+                    SEVERITY_RANK.get(x["severity"], 0),
+                    x["http_200_hits"] > 0,
+                    x["total_hits"],
+                ),
+                reverse=True,
+            )
         return items
 
     external_services = _finalize("external")
     internal_services = _finalize("internal_test")
     category_totals: Counter[str] = Counter()
+    verdict_counts: Counter[str] = Counter()
     for item in external_services:
         for cat, cnt in item["category_counts"].items():
             category_totals[cat] += cnt
+        verdict_counts[item.get("verdict_code", "gw_blocked")] += 1
+
+    confirmed_risk_count = verdict_counts.get("confirmed_risk", 0)
+    need_check_count = verdict_counts.get("need_check", 0)
+    safe_blocked_count = len(external_services) - confirmed_risk_count - need_check_count
 
     return {
         "external_service_count": len(external_services),
         "external_gw_hits": sum(x["gw_hits"] for x in external_services),
         "external_app_hits": sum(x["app_hits"] for x in external_services),
         "external_total_hits": sum(x["total_hits"] for x in external_services),
+        "confirmed_risk_count": confirmed_risk_count,
+        "need_check_count": need_check_count,
+        "safe_blocked_count": safe_blocked_count,
+        "verdict_counts": dict(verdict_counts),
         "external_critical_services": [x["service"] for x in external_services if x["severity"] == "critical"],
         "external_category_totals": dict(category_totals.most_common()),
         "external_services": external_services,
@@ -2033,6 +2621,7 @@ def _analyze_pay_service_callbacks(sources: dict[str, dict[str, Any]]) -> dict[s
                 "authorities": Counter(),
                 "user_agents": Counter(),
                 "layers": set(),
+                "events": [],
                 "samples": [],
             },
         )
@@ -2046,35 +2635,45 @@ def _analyze_pay_service_callbacks(sources: dict[str, dict[str, Any]]) -> dict[s
         if ev["user_agent"] != "-":
             grp["user_agents"][ev["user_agent"]] += ev["hit_count"]
         grp["layers"].add(ev["layer"])
+        grp["events"].append(ev)
         if len(grp["samples"]) < 4:
             grp["samples"].append(ev)
 
-    attack_groups = [
-        {
-            "anomaly_type": g["anomaly_type"],
-            "anomaly_label": g["anomaly_label"],
-            "actor_type": g["actor_type"],
-            "severity": g["severity"],
-            "hit_count": g["hit_count"],
-            "uniq_ip_count": len(g["ips"]),
-            "source_ips": [ip for ip, _ in g["ips"].most_common(8)],
-            "uniq_path_count": len(g["paths"]),
-            "top_paths": [{"path": p, "hit_count": n} for p, n in g["paths"].most_common(6)],
-            "authorities": [a for a, _ in g["authorities"].most_common(4)],
-            "user_agents": [ua for ua, _ in g["user_agents"].most_common(4)],
-            "layers": sorted(g["layers"]),
-            "samples": g["samples"],
-        }
-        for g in sorted(
-            attack_groups_map.values(),
-            key=lambda x: (
-                x["actor_type"] == "external",
-                PAY_ANOMALY_RANK.get(x["anomaly_type"], 0),
-                x["hit_count"],
-            ),
-            reverse=True,
+    attack_groups: list[dict[str, Any]] = []
+    for g in attack_groups_map.values():
+        verdict = assess_pay_attack_group_verdict(g, g["events"])
+        attack_groups.append(
+            {
+                "anomaly_type": g["anomaly_type"],
+                "anomaly_label": g["anomaly_label"],
+                "actor_type": g["actor_type"],
+                "severity": verdict["severity"],
+                "verdict_code": verdict["verdict_code"],
+                "verdict_tag": verdict["verdict_tag"],
+                "verdict_color": verdict["verdict_color"],
+                "real_penetration": verdict["real_penetration"],
+                "leak_risk": verdict["leak_risk"],
+                "verdict_reason": verdict["verdict_reason"],
+                "hit_count": g["hit_count"],
+                "uniq_ip_count": len(g["ips"]),
+                "source_ips": [ip for ip, _ in g["ips"].most_common(8)],
+                "uniq_path_count": len(g["paths"]),
+                "top_paths": [{"path": p, "hit_count": n} for p, n in g["paths"].most_common(6)],
+                "authorities": [a for a, _ in g["authorities"].most_common(4)],
+                "user_agents": [ua for ua, _ in g["user_agents"].most_common(4)],
+                "layers": sorted(g["layers"]),
+                "samples": g["samples"],
+            }
         )
-    ]
+    attack_groups.sort(
+        key=lambda x: (
+            x["actor_type"] == "external",
+            VERDICT_RANK.get(x["verdict_code"], 0),
+            PAY_ANOMALY_RANK.get(x["anomaly_type"], 0),
+            x["hit_count"],
+        ),
+        reverse=True,
+    )
 
     # Aggregate callback business errors by (path, http_code, business_code)
     err_group_map: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -2118,6 +2717,7 @@ def _analyze_pay_service_callbacks(sources: dict[str, dict[str, Any]]) -> dict[s
     external_attack_events = [e for e in attack_events if e["actor_type"] == "external"]
     internal_probe_events = [e for e in attack_events if e["actor_type"] == "internal_test"]
     traversal_events = [e for e in external_attack_events if e["anomaly_type"] == "path_traversal"]
+    ext_groups = [g for g in attack_groups if g["actor_type"] == "external"]
 
     return {
         "entrypoint": "3rdgate.aihuishou.com (third-gateway 路由 pay-service-1174: /pay-service-notify/ → pay-service /pay-service/notification/)",
@@ -2129,6 +2729,8 @@ def _analyze_pay_service_callbacks(sources: dict[str, dict[str, Any]]) -> dict[s
         "external_attack_event_count": len(external_attack_events),
         "external_attack_uniq_ips": len({e["source_ip"] for e in external_attack_events if e["source_ip"] != "-"}),
         "path_traversal_hits": sum(e["hit_count"] for e in traversal_events),
+        "confirmed_risk_groups": sum(1 for g in ext_groups if g["verdict_code"] == "confirmed_risk"),
+        "need_check_groups": sum(1 for g in ext_groups if g["verdict_code"] == "need_check"),
         "internal_probe_hits": sum(e["hit_count"] for e in internal_probe_events),
         "callback_error_hits": sum(e["hit_count"] for e in callback_errors),
         "channels": channels,
@@ -2139,7 +2741,12 @@ def _analyze_pay_service_callbacks(sources: dict[str, dict[str, Any]]) -> dict[s
     }
 
 
-def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def analyze_scan(
+    window: ScanWindow,
+    sources: dict[str, dict[str, Any]],
+    *,
+    spa_baselines: dict[str, set[int]] | None = None,
+) -> dict[str, Any]:
     gateway_route_map: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     gateway_total = 0
 
@@ -2159,7 +2766,8 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
             app = _clean_text(row.get("app"))
             authority = _clean_text(row.get("authority"))
             route_name = _clean_text(row.get("route_name"))
-            upstream_service = parse_upstream_service(str(row.get("upstream_cluster") or ""))
+            raw_upstream = _clean_text(row.get("upstream_cluster"), "")
+            upstream_service = parse_upstream_service(raw_upstream)
             key = (source_label, app, authority, route_name, upstream_service)
             bucket = gateway_route_map.setdefault(
                 key,
@@ -2168,6 +2776,7 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
                     "gateway_app": app,
                     "authority": authority,
                     "route_name": route_name,
+                    "upstream_cluster": raw_upstream,
                     "upstream_service": upstream_service,
                     "hit_count": 0,
                     "no_waf_count": 0,
@@ -2268,6 +2877,7 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
                 "gateway_app": bucket["gateway_app"],
                 "authority": bucket["authority"],
                 "route_name": bucket["route_name"],
+                "upstream_cluster": bucket.get("upstream_cluster", ""),
                 "upstream_service": bucket["upstream_service"],
                 "route_display": (
                     f"{bucket['authority']} → {bucket['cluster']}({bucket['gateway_app']}) "
@@ -2405,7 +3015,12 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
             all_uas[ua] += route["hit_count"]
 
     # New: All-service threat summary & dedicated pay-service payment callback analysis
-    all_service_threats = _analyze_all_service_threats(sources, gateway_routes, app_entry_routes)
+    all_service_threats = _analyze_all_service_threats(
+        sources,
+        gateway_routes,
+        app_entry_routes,
+        spa_baselines=spa_baselines,
+    )
     pay_service_callbacks = _analyze_pay_service_callbacks(sources)
 
     failed_sources = [
@@ -2484,6 +3099,9 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
             "user_agents": [ua for ua, _ in all_uas.most_common()],
             "external_threat_services": all_service_threats["external_service_count"],
             "external_threat_hits": all_service_threats["external_total_hits"],
+            "confirmed_risk_services": all_service_threats["confirmed_risk_count"],
+            "need_check_services": all_service_threats["need_check_count"],
+            "safe_blocked_services": all_service_threats["safe_blocked_count"],
             "internal_test_services": all_service_threats["internal_test_service_count"],
             "internal_test_hits": all_service_threats["internal_test_total_hits"],
             "pay_callback_total": pay_service_callbacks["total_callbacks"],
@@ -2510,7 +3128,7 @@ def _format_code_counts(codes: dict[str, int]) -> str:
 
 def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *, span_label: str = "本窗口") -> None:
     lines.append("")
-    lines.append("**三、`pay-service` 支付回调专项统计（单独列出）**")
+    lines.append("**三、`pay-service` 支付回调安全与风险（单独列出）**")
     lines.append(f"- **回调入口**：`{_escape_md_inline(pay['entrypoint'])}`")
     traversal_note = (
         f"（含 **🔴 路径穿越 {pay['path_traversal_hits']} 次**）" if pay["path_traversal_hits"] > 0 else ""
@@ -2518,8 +3136,8 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *
     err_note = f" | 渠道业务报错 **{pay['callback_error_hits']}** 次" if pay["callback_error_hits"] > 0 else ""
     internal_note = f" | 内部测试探测 **{pay['internal_probe_hits']}** 次" if pay["internal_probe_hits"] > 0 else ""
     lines.append(
-        f"- **{span_label}概览**：总回调 **{pay['total_callbacks']}** 次（{pay['channel_count']} 个渠道，2xx/3xx **{pay['total_2xx_3xx']}** / 4xx-5xx **{pay['total_4xx_5xx']}**）"
-        f" | 外部攻击/探测 **{pay['external_attack_hits']}** 次{traversal_note}（{pay['external_attack_uniq_ips']} 个独立 IP）{err_note}{internal_note}"
+        f"- **{span_label}安全概览**：外部攻击/探测 **{pay['external_attack_hits']}** 次{traversal_note}"
+        f"（{pay['external_attack_uniq_ips']} 个独立 IP）{err_note}{internal_note}"
     )
 
     if pay["attack_groups"]:
@@ -2530,10 +3148,17 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *
             ips_bit = "、".join(f"`{_escape_md_inline(ip)}`" for ip in grp["source_ips"][:4]) or "-"
             if grp["uniq_ip_count"] > 4:
                 ips_bit += f" 等共 {grp['uniq_ip_count']} 个 IP"
+            verdict_bit = (
+                f" | 细追：**{grp.get('verdict_tag', '-')}**（{'有穿透' if grp.get('real_penetration') else '无穿透'} / {grp.get('leak_risk', '-')}）"
+                if grp.get("verdict_tag")
+                else ""
+            )
             lines.append(
                 f"  {idx}. {badge} {actor_tag}**{grp['anomaly_label']}**：**{grp['hit_count']}** 次"
-                f"（涉及 {grp['uniq_path_count']} 个路径 | IP：{ips_bit}）"
+                f"（涉及 {grp['uniq_path_count']} 个路径 | IP：{ips_bit}）{verdict_bit}"
             )
+            if grp.get("verdict_reason"):
+                lines.append(f"     - 细追结论：{grp['verdict_reason']}")
             sample_limit = 3 if grp["anomaly_type"] in {"path_traversal", "forged_post"} else 2
             for s in grp["samples"][:sample_limit]:
                 code_bit = f"HTTP={s['http_code']}" + (
@@ -2547,7 +3172,7 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *
                     f"UA=`{_escape_md_inline(_truncate_path(s['user_agent'], 42))}` | {ref_label}=`{_escape_md_inline(s['ref_id'])}`"
                 )
     else:
-        lines.append("- **异常与攻击**：无（未发现路径穿越、伪造回调或非 POST 探测）。")
+        lines.append("- **异常与攻击**：无（未发现路径穿越、伪造回调或非 POST 探测，无真实穿透及数据泄露风险）。")
 
     if pay["callback_error_summary"]:
         err_bits = [
@@ -2555,22 +3180,6 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *
             for e in pay["callback_error_summary"][:4]
         ]
         lines.append(f"- **渠道回调业务报错**：{'；'.join(err_bits)}")
-
-    if pay["channels"]:
-        lines.append("- **各支付渠道回调量统计**：")
-        for ch in pay["channels"][:10]:
-            top_ep = ch["top_endpoints"][0] if ch["top_endpoints"] else None
-            ep_bit = (
-                f" | Top: `{_escape_md_inline(_truncate_path(top_ep['path'], 55))}` ({top_ep['hit_count']})"
-                if top_ep
-                else ""
-            )
-            lines.append(
-                f"  - **{ch['label']}**：**{ch['hit_count']}** 次（最大独立 IP {ch['uniq_ip_max']}，"
-                f"HTTP {_format_code_counts(ch['http_codes'])}）{ep_bit}"
-            )
-    else:
-        lines.append("- **各支付渠道回调量统计**：窗口内无外部支付回调记录。")
 
 
 def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None = None) -> str:
@@ -2581,7 +3190,6 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
     span_label = window_info.get("span_label") or "本窗口"
     window_label = window_info["label"]
     totals = report["totals"]
-    sources = report["sources"]
     threats = report.get("all_service_threats", {})
     pay = report.get("pay_service_callbacks", {})
 
@@ -2613,12 +3221,6 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
         )
         if pay:
             _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
-        lines.append("")
-        lines.append("**已核验数据源**")
-        for src in sources.values():
-            lines.append(f"- {src['label']}：正常（0 命中）")
-        if archive_path is not None:
-            lines.append(f"\n本地归档：`{archive_path}`")
         return "\n".join(lines)
 
     if status == "degraded":
@@ -2627,16 +3229,6 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
         )
         if pay and (pay.get("total_callbacks") or pay.get("attack_groups")):
             _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
-        lines.append("")
-        lines.append("**数据源核验状态**")
-        for src in sources.values():
-            if src["ok"]:
-                flag = "正常" if src["complete"] else "结果不完整"
-                lines.append(f"- {src['label']}：{flag}（ARTEX {src['hit_count']} 命中）")
-            else:
-                lines.append(f"- {src['label']}：失败 — {src['error']}")
-        if archive_path is not None:
-            lines.append(f"\n本地归档：`{archive_path}`")
         return "\n".join(lines)
 
     # status == "detected"
@@ -2721,10 +3313,17 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
                 hit_parts.append(f"应用 {item['app_hits']}")
             pen_bit = f" | **200穿透 {item['http_200_hits']}**" if item["http_200_hits"] > 0 else ""
             burst_bit = f" | 单IP扫 {item['max_burst_paths']} 路径" if item["max_burst_paths"] >= 20 else ""
+            verdict_bit = (
+                f" | 细追：**{item.get('verdict_tag', '-')}**（{'有穿透' if item.get('real_penetration') else '无穿透'} / {item.get('leak_risk', '-')}）"
+                if item.get("verdict_tag")
+                else ""
+            )
             lines.append(
                 f"{idx}. {badge} **`{_escape_md_inline(item['service'])}`**{auth_bit} — {cats} | "
-                f"{'/'.join(hit_parts)} 次 | {item['waf_status']}{pen_bit}{burst_bit} | 独立 IP≈{item['uniq_ip_count']}"
+                f"{'/'.join(hit_parts)} 次 | {item['waf_status']}{pen_bit}{burst_bit} | 独立 IP≈{item['uniq_ip_count']}{verdict_bit}"
             )
+            if item.get("verdict_reason"):
+                lines.append(f"   - 细追结论：{item['verdict_reason']}")
             if item["samples"]:
                 s = item["samples"][0]
                 lines.append(
@@ -2755,22 +3354,599 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
     if pay:
         _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
 
-    lines.append("")
-    lines.append("**数据源核验**")
-    for src in sources.values():
-        if src["ok"]:
-            lines.append(f"- {src['label']}：正常")
-        else:
-            lines.append(f"- {src['label']}：失败 — {src['error']}")
-
-    if archive_path is not None:
-        lines.append(f"\n完整归档（含全部服务明细与原始样本）：`{archive_path}`")
-
     rendered = "\n".join(lines)
     if len(rendered) > MAX_FEISHU_MARKDOWN_CHARS:
-        suffix = "\n\n（消息超出长度上限已截断，完整全服务统计、支付回调明细与证据请查看本地归档文件）"
+        suffix = "\n\n（消息超出长度上限已截断）"
         rendered = rendered[: MAX_FEISHU_MARKDOWN_CHARS - len(suffix)] + suffix
     return rendered
+
+
+SHORT_CATEGORY_LABELS = {
+    "ARTEX 渗透": "ARTEX",
+    "路径穿越/编码绕过": "路径穿越",
+    "注入/RCE/敏感读取": "注入读取",
+    "Actuator/监控敏感端点": "敏感端点",
+    "敏感文件/代码泄露": "敏感文件",
+    "文档/控制台/组件探测": "控制台探测",
+    "CMS/Web漏洞路径探测": "Web漏洞",
+    "主动漏洞/目录扫描器": "主动扫描器",
+    "互联网资产侦察": "资产侦察",
+    "高频 4xx 目录爆破": "4xx爆破",
+    "内部安全测试": "内部测试",
+}
+
+RISK_TAG_MAP = {
+    "critical": ("高危", "red"),
+    "high": ("中高", "orange"),
+    "medium": ("中危", "yellow"),
+    "low": ("低危", "neutral"),
+}
+
+
+def _short_category(cat: str) -> str:
+    return SHORT_CATEGORY_LABELS.get(cat, cat)
+
+
+def _short_pay_path(path: str, limit: int = 44) -> str:
+    text = _clean_text(path, "-")
+    for prefix in ("/pay-service/notification", "/pay-service-notify"):
+        if text.lower().startswith(prefix):
+            trimmed = text[len(prefix) :]
+            text = trimmed if trimmed.startswith("/") else f"/{trimmed}"
+            break
+    return _truncate_path(text, limit)
+
+
+def _kpi_column(title: str, value: str, subline: str, *, bg: str = "cus-kpi-bg") -> dict[str, Any]:
+    return {
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "vertical_align": "top",
+        "background_style": bg,
+        "padding": "10px 10px",
+        "vertical_spacing": "2px",
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>{title}</font>\n## {value}\n<font color='grey'>{subline}</font>",
+                "text_size": "notation",
+            }
+        ],
+    }
+
+
+def render_feishu_card(report: dict[str, Any]) -> dict[str, Any]:
+    """Build a clean, dark-mode-ready Feishu Interactive Card (Schema 2.0)."""
+    status = report["status"]
+    alert_level = report.get("alert_level", status)
+    window_info = report["window"]
+    display_tag = window_info.get("display_tag") or report["report_date"]
+    span_label = window_info.get("span_label") or "本窗口"
+    totals = report["totals"]
+    threats = report.get("all_service_threats", {})
+    pay = report.get("pay_service_callbacks", {})
+
+    artex_total = totals.get("gateway_hits", 0) + totals.get("tls_access_hits", 0)
+    ext_services = threats.get("external_services", [])
+    int_services = threats.get("internal_test_services", [])
+    confirmed_cnt = threats.get(
+        "confirmed_risk_count",
+        sum(1 for x in ext_services if x.get("verdict_code") == "confirmed_risk"),
+    )
+    need_check_cnt = threats.get(
+        "need_check_count",
+        sum(1 for x in ext_services if x.get("verdict_code") == "need_check"),
+    )
+    safe_cnt = max(0, len(ext_services) - confirmed_cnt - need_check_cnt)
+
+    ext_pay_groups = [g for g in pay.get("attack_groups", []) if g["actor_type"] == "external"]
+    pay_attacks = pay.get("external_attack_hits", 0)
+    pay_traversals = pay.get("path_traversal_hits", 0)
+    pay_errors = pay.get("callback_error_hits", 0)
+    pay_confirmed_cnt = sum(1 for g in ext_pay_groups if g.get("verdict_code") == "confirmed_risk")
+    pay_need_check_cnt = sum(1 for g in ext_pay_groups if g.get("verdict_code") == "need_check")
+    pay_confirmed_risk = pay_confirmed_cnt > 0
+    pay_real_risk = pay_confirmed_risk or pay_need_check_cnt > 0
+
+    # Header styling strictly follows verdict-calibrated semantic color rules
+    if status == "degraded":
+        template = "yellow"
+        icon_token = "warning_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "数据源异常"}, "color": "yellow"}]
+        summary_text = f"生产安全巡检 {display_tag} · 数据源异常"
+    elif status == "clean":
+        template = "green"
+        icon_token = "done_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "巡检正常"}, "color": "green"}]
+        summary_text = f"生产安全巡检 {display_tag} · 无安全风险 · pay-service 回调 0 攻击"
+    elif alert_level == "internal_test_only":
+        template = "blue"
+        icon_token = "info_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "仅内部测试"}, "color": "blue"}]
+        summary_text = f"生产安全巡检 {display_tag} · 仅见内部安全测试 ({len(int_services)} 服务)"
+    elif artex_total > 0 or confirmed_cnt > 0 or pay_confirmed_risk:
+        template = "red"
+        icon_token = "warning_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "高危·有真实穿透"}, "color": "red"}]
+        if pay_traversals > 0 and pay_confirmed_risk:
+            header_tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "支付回调穿透"}, "color": "red"})
+        elif pay_confirmed_risk:
+            header_tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "支付回调实险"}, "color": "red"})
+        elif artex_total > 0:
+            header_tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "ARTEX 命中"}, "color": "red"})
+        summary_text = (
+            f"生产安全巡检 {display_tag} · 高危实险 {confirmed_cnt} 项 · "
+            f"外部受扫 {len(ext_services)} 服务 · pay-service 回调风险 {pay_attacks} 次"
+        )
+    elif need_check_cnt > 0 or pay_real_risk:
+        template = "orange"
+        icon_token = "warning_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "200·待确认"}, "color": "orange"}]
+        if pay_real_risk:
+            header_tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "支付回调待核"}, "color": "orange"})
+        summary_text = (
+            f"生产安全巡检 {display_tag} · 待确认 {need_check_cnt} 项 · "
+            f"外部受扫 {len(ext_services)} 服务 · pay-service 回调风险 {pay_attacks} 次"
+        )
+    else:
+        template = "turquoise"
+        icon_token = "info_outlined"
+        header_tags = [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "有扫描·无穿透"}, "color": "turquoise"}]
+        summary_text = (
+            f"生产安全巡检 {display_tag} · 外部受扫 {len(ext_services)} 服务（经细追均无真实穿透及泄露风险） · "
+            f"pay-service 回调风险 {pay_attacks} 次"
+        )
+
+    elements: list[dict[str, Any]] = []
+
+    # Source failure/incomplete alert banner (ONLY shown on real failure; never shown when healthy)
+    if report["failed_sources"] or report["incomplete_sources"]:
+        warn_lines: list[str] = []
+        if report["failed_sources"]:
+            items = "；".join(f"{x['label']}（{x['error']}）" for x in report["failed_sources"])
+            warn_lines.append(f"**数据源查询异常**：{items}")
+        if report["incomplete_sources"]:
+            names = "、".join(x["label"] for x in report["incomplete_sources"])
+            warn_lines.append(f"**结果不完整**：{names}（数据可能偏低）")
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "background_style": "cus-warn-bg",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "padding": "8px 12px",
+                        "elements": [{"tag": "markdown", "content": "\n".join(warn_lines), "text_size": "notation"}],
+                    }
+                ],
+            }
+        )
+
+    # Block 1: KPI Metric Strip (Single Visual Focal Point)
+    artex_val = f"<font color='red'>{artex_total:,}</font>" if artex_total > 0 else "0"
+    artex_sub = f"网关 {totals['gateway_hits']} · 应用 {totals['tls_access_hits']}" if artex_total > 0 else "未命中"
+
+    ext_color = "red" if confirmed_cnt > 0 else ("orange" if need_check_cnt > 0 else "")
+    ext_val = f"<font color='{ext_color}'>{len(ext_services)}</font>" if ext_color else str(len(ext_services))
+    if confirmed_cnt > 0 and need_check_cnt > 0:
+        ext_sub = f"<font color='red'>穿透 {confirmed_cnt}</font> · 待核 {need_check_cnt}"
+    elif confirmed_cnt > 0:
+        ext_sub = f"<font color='red'>有穿透 {confirmed_cnt}</font> · 无险 {safe_cnt}"
+    elif need_check_cnt > 0:
+        ext_sub = f"<font color='orange'>待核 {need_check_cnt}</font> · 无险 {safe_cnt}"
+    elif ext_services:
+        ext_sub = "0 实险 · 全部无穿透"
+    else:
+        ext_sub = "无扫描"
+
+    pay_val = (
+        f"<font color='red'>{pay_attacks:,}</font>"
+        if pay_confirmed_risk
+        else (f"<font color='orange'>{pay_attacks:,}</font>" if pay_real_risk else f"{pay_attacks:,}")
+    )
+    if pay_traversals > 0 and pay_confirmed_risk:
+        pay_sub = f"<font color='red'>穿越穿透 {pay_traversals} · 查泄露</font>"
+    elif pay_confirmed_risk:
+        pay_sub = f"<font color='red'>实险 {pay_confirmed_cnt} 项 · 查泄露</font>"
+    elif pay_real_risk:
+        pay_sub = f"<font color='orange'>异常待核 {pay_need_check_cnt} 项</font>"
+    elif pay_attacks > 0:
+        pay_sub = "外部探测 · 均已拦截"
+    elif pay_errors > 0:
+        pay_sub = f"0 攻击 · 业务报错 {pay_errors}"
+    else:
+        pay_sub = "无攻击 · 无泄露风险"
+
+    int_val = str(len(int_services))
+    int_sub = f"命中 {threats.get('internal_test_total_hits', 0):,} 次" if int_services else "无活动"
+
+    elements.append(
+        {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+                _kpi_column("ARTEX 渗透", artex_val, artex_sub, bg="cus-danger-bg" if artex_total > 0 else "cus-kpi-bg"),
+                _kpi_column(
+                    "外部受扫服务",
+                    ext_val,
+                    ext_sub,
+                    bg="cus-danger-bg" if confirmed_cnt > 0 else ("cus-warn-bg" if need_check_cnt > 0 else "cus-kpi-bg"),
+                ),
+                _kpi_column(
+                    "pay-service 回调风险",
+                    pay_val,
+                    pay_sub,
+                    bg="cus-danger-bg" if pay_confirmed_risk else ("cus-warn-bg" if pay_real_risk else "cus-kpi-bg"),
+                ),
+                _kpi_column("内部安全测试", int_val, int_sub, bg="cus-kpi-bg"),
+            ],
+        }
+    )
+
+    # Optional dedicated ARTEX callout (ONLY rendered when ARTEX > 0; zero clutter when 0)
+    if artex_total > 0:
+        artex_lines = ["**<font color='red'>ARTEX 渗透命中线路（高危 · 存在穿透及泄露风险）</font>**"]
+        for route in report["gateway_routes"][:5]:
+            ips = "、".join(f"`{_escape_md_inline(_first_ip(ip))}`" for ip in route["source_ips"][:3]) or "-"
+            top_p = route["top_paths"][0]["path"] if route["top_paths"] else (route["samples"][0]["path"] if route["samples"] else "-")
+            req_id = route["samples"][0]["request_id"] if route["samples"] else "-"
+            artex_lines.append(
+                f"- **`{_escape_md_inline(route['authority'])}`** → `{_escape_md_inline(route['route_name'])}` "
+                f"→ `{_escape_md_inline(route['upstream_service'])}` · **{route['hit_count']}** 次 · {route['waf_status']}\n"
+                f"  <font color='grey'>IP {ips} · 路径 `{_escape_md_inline(_truncate_path(top_p, 60))}` · reqId `{_escape_md_inline(req_id)}`</font>"
+            )
+        if not report["gateway_routes"]:
+            for route in report["app_entry_routes"][:4]:
+                artex_lines.append(
+                    f"- **`{_escape_md_inline(route['host'])}`** → `{_escape_md_inline(route['service'])}` · **{route['hit_count']}** 次"
+                )
+        if report["downstream_services"]:
+            ds_names = "、".join(f"`{_escape_md_inline(s['service'])}`({s['hit_count']})" for s in report["downstream_services"][:5])
+            artex_lines.append(f"- <font color='grey'>穿透下游：{ds_names}</font>")
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "background_style": "cus-danger-bg",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "padding": "10px 12px",
+                        "elements": [{"tag": "markdown", "content": "\n".join(artex_lines)}],
+                    }
+                ],
+            }
+        )
+
+    # Block 2: All-Service External Scan & Attack Table + Per-Service Forensic Verdict
+    if ext_services:
+        vc = threats.get("verdict_counts") or {}
+        if confirmed_cnt == 0 and need_check_cnt == 0:
+            breakdown = []
+            if vc.get("spa_fallback"):
+                breakdown.append(f"SPA兜底 {vc['spa_fallback']}")
+            if vc.get("gw_blocked"):
+                breakdown.append(f"网关拦截 {vc['gw_blocked']}")
+            if vc.get("app_rejected"):
+                breakdown.append(f"应用拦截 {vc['app_rejected']}")
+            bd_txt = f"（{' · '.join(breakdown)}）" if breakdown else ""
+            sec_sub = f"共 {len(ext_services)} 个服务/域名 · 经细追均无真实穿透及数据泄露风险{bd_txt}"
+        else:
+            sec_sub = (
+                f"共 {len(ext_services)} 个服务/域名 · "
+                f"有穿透/待核 {confirmed_cnt + need_check_cnt} 项 · 无穿透已拦截/兜底 {safe_cnt} 项"
+            )
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"**全服务外部扫描与攻击（含细追研判）**\n<font color='grey'>{sec_sub}</font>",
+            }
+        )
+
+        # Prominent forensic callout above the table ONLY for real penetration / need-check targets
+        real_risk_items = [item for item in ext_services if item.get("real_penetration")]
+        if real_risk_items:
+            box_bg = "cus-danger-bg" if confirmed_cnt > 0 else "cus-warn-bg"
+            box_title = (
+                "**<font color='red'>需优先核查（存在穿透 / 泄露风险）</font>**"
+                if confirmed_cnt > 0
+                else "**<font color='orange'>HTTP 200 响应待确认项</font>**"
+            )
+            risk_lines = [box_title]
+            for item in real_risk_items[:6]:
+                dom = (
+                    f"（`{_escape_md_inline(item['authorities'][0])}`）"
+                    if item["authorities"] and item["authorities"][0] != item["service"]
+                    else ""
+                )
+                l_color = "red" if item.get("verdict_code") == "confirmed_risk" else "orange"
+                risk_lines.append(
+                    f"- **`{_escape_md_inline(item['service'])}`**{dom} · "
+                    f"<font color='{l_color}'>**{item.get('verdict_tag', '待确认')}**</font>"
+                    f"（有真实穿透 · 泄露风险：**{item.get('leak_risk', '待确认')}**）\n"
+                    f"  <font color='grey'>结论：{item.get('verdict_reason', '-')}</font>"
+                )
+                if item["samples"]:
+                    s = item["samples"][0]
+                    risk_lines.append(
+                        f"  <font color='grey'>{item['waf_status']} · `{s['method']} {_escape_md_inline(_truncate_path(s['path'], 58))}` "
+                        f"(HTTP {s['http_code']}) · IP `{_escape_md_inline(s['source_ip'])}` · ref `{_escape_md_inline(s['ref_id'])}`</font>"
+                    )
+            elements.append(
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "background_style": box_bg,
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "padding": "10px 12px",
+                            "elements": [{"tag": "markdown", "content": "\n".join(risk_lines), "text_size": "notation"}],
+                        }
+                    ],
+                }
+            )
+
+        # Clean 5-column table (fits Feishu chat pane with zero horizontal clipping)
+        service_rows: list[dict[str, Any]] = []
+        for item in ext_services[:20]:
+            r_text, r_color = RISK_TAG_MAP.get(item["severity"], ("低危", "neutral"))
+            auth_hint = ""
+            if item["authorities"] and item["authorities"][0] != item["service"] and ".svc.cluster.local" not in item["authorities"][0]:
+                auth_hint = f"\n<font color='grey'>{_escape_md_inline(_truncate_path(item['authorities'][0], 24))}</font>"
+            cats_short = " · ".join(_short_category(c) for c in item["categories"][:2])
+            v_code = item.get("verdict_code", "gw_blocked")
+            v_tag = item.get("verdict_tag", "无穿透·网关拦截")
+            v_color = item.get("verdict_color", "green")
+            if item["http_200_hits"] > 0:
+                if v_code == "confirmed_risk":
+                    hits_md = f"{item['total_hits']:,} / <font color='red'>{item['http_200_hits']:,}</font>"
+                elif v_code == "need_check":
+                    hits_md = f"{item['total_hits']:,} / <font color='orange'>{item['http_200_hits']:,}</font>"
+                elif v_code == "spa_fallback":
+                    hits_md = f"{item['total_hits']:,} / <font color='grey'>{item['http_200_hits']:,}(SPA)</font>"
+                else:
+                    hits_md = f"{item['total_hits']:,} / <font color='grey'>{item['http_200_hits']:,}(拒)</font>"
+            else:
+                hits_md = f"{item['total_hits']:,} / <font color='grey'>0</font>"
+            service_rows.append(
+                {
+                    "risk": [{"text": r_text, "color": r_color}],
+                    "service": f"**{_escape_md_inline(_truncate_path(item['service'], 24))}**{auth_hint}",
+                    "category": cats_short,
+                    "hits": hits_md,
+                    "verdict": [{"text": v_tag, "color": v_color}],
+                }
+            )
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 8,
+                "row_height": "auto",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "notation",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "risk", "display_name": "风险", "data_type": "options", "width": "auto"},
+                    {"name": "service", "display_name": "服务 / 域名", "data_type": "markdown", "width": "auto"},
+                    {"name": "category", "display_name": "类型", "data_type": "text", "width": "auto"},
+                    {"name": "hits", "display_name": "命中/200", "data_type": "markdown", "width": "auto"},
+                    {"name": "verdict", "display_name": "细追结论", "data_type": "options", "width": "auto"},
+                ],
+                "rows": service_rows,
+            }
+        )
+
+        # Collapsible per-service forensic verdict & log evidence panel (covers WAF, path, IP, UA, Ref)
+        evidence_lines: list[str] = []
+        for item in ext_services[:15]:
+            dom = (
+                f"（`{_escape_md_inline(item['authorities'][0])}`）"
+                if item["authorities"] and item["authorities"][0] != item["service"]
+                else ""
+            )
+            pen_label = "有真实穿透" if item.get("real_penetration") else "无真实穿透"
+            leak_label = item.get("leak_risk", "无泄露风险")
+            v_color = item.get("verdict_color", "green")
+            verdict_head = f"<font color='{v_color}'>**{pen_label} · {leak_label}**</font>"
+            line = f"- **{item['service']}**{dom} · {verdict_head}：{item.get('verdict_reason', '-')}"
+            if item["samples"]:
+                s = item["samples"][0]
+                code_bit = f"HTTP {s['http_code']}" + (
+                    f"/业务{s['business_code']}" if s.get("business_code") not in {None, "-", ""} else ""
+                )
+                line += (
+                    f"\n  <font color='grey'>{item['waf_status']} · `{s['method']} {_escape_md_inline(_truncate_path(s['path'], 62))}` "
+                    f"({code_bit}) · {s['time']} · IP `{_escape_md_inline(s['source_ip'])}` · ref `{_escape_md_inline(s['ref_id'])}`</font>"
+                )
+            evidence_lines.append(line)
+        if evidence_lines:
+            elements.append(
+                {
+                    "tag": "collapsible_panel",
+                    "expanded": False,
+                    "padding": "8px 12px",
+                    "border": {"color": "grey-300", "corner_radius": "6px"},
+                    "header": {
+                        "title": {
+                            "tag": "plain_text",
+                            "content": f"展开逐项细追结论与日志证据（共 {len(evidence_lines)} 项 · 含 WAF / 路径 / IP / Ref）",
+                        },
+                        "background_color": "cus-kpi-bg",
+                    },
+                    "elements": [{"tag": "markdown", "content": "\n".join(evidence_lines), "text_size": "notation"}],
+                }
+            )
+    elif status != "degraded":
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"**全服务外部扫描与攻击**\n<font color='grey'>{span_label}未发现外部扫描、路径穿越或漏洞探测。</font>",
+            }
+        )
+
+    # Collapsible Internal Security Test summary (never clutters main view)
+    if int_services:
+        int_lines = [
+            f"- `{_escape_md_inline(item['service'])}` — **{item['total_hits']:,}** 次"
+            + (f"（200×{item['http_200_hits']:,}）" if item["http_200_hits"] > 0 else "")
+            + f" · <font color='grey'>{' / '.join(_short_category(c) for c in item['categories'][:2])}</font>"
+            for item in int_services[:15]
+        ]
+        if len(int_services) > 15:
+            int_lines.append(f"- <font color='grey'>其余 {len(int_services) - 15} 个服务略</font>")
+        elements.append(
+            {
+                "tag": "collapsible_panel",
+                "expanded": False,
+                "padding": "8px 12px",
+                "border": {"color": "grey-300", "corner_radius": "6px"},
+                "header": {
+                    "title": {
+                        "tag": "plain_text",
+                        "content": f"内部安全测试（ahs-security-test · {len(int_services)} 个服务 · {threats.get('internal_test_total_hits', 0):,} 次）",
+                    },
+                    "background_color": "cus-kpi-bg",
+                },
+                "elements": [{"tag": "markdown", "content": "\n".join(int_lines), "text_size": "notation"}],
+            }
+        )
+
+    # Block 3: Dedicated pay-service Payment Callback Security & Risk Section (security/risk only, no normal callbacks)
+    if pay:
+        pay_sub_bits = ["3rdgate.aihuishou.com · 路由 pay-service-1174"]
+        if pay_attacks > 0:
+            pay_sub_bits.append(f"外部异常 {pay_attacks} 次")
+        if pay.get("internal_probe_hits", 0) > 0:
+            pay_sub_bits.append(f"内部测试 {pay['internal_probe_hits']} 次")
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"**pay-service 支付回调安全**\n<font color='grey'>{' · '.join(pay_sub_bits)}</font>",
+            }
+        )
+
+        # Highlight external pay-service attacks with per-group forensic verdict
+        if ext_pay_groups:
+            pay_box_bg = "cus-danger-bg" if pay_confirmed_risk else ("cus-warn-bg" if pay_real_risk else "cus-kpi-bg")
+            if pay_confirmed_risk:
+                pay_box_title = "**<font color='red'>支付回调异常与攻击告警（存在真实穿透）</font>**"
+            elif pay_real_risk:
+                pay_box_title = "**<font color='orange'>支付回调异常告警（需进一步确认）</font>**"
+            else:
+                pay_box_title = "**<font color='green'>支付回调外部探测（经细追均已拦截 · 无穿透泄露）</font>**"
+            atk_lines = [pay_box_title]
+            for grp in ext_pay_groups[:5]:
+                ips_preview = "、".join(f"`{_escape_md_inline(ip)}`" for ip in grp["source_ips"][:3]) or "-"
+                if grp["uniq_ip_count"] > 3:
+                    ips_preview += f" 等 {grp['uniq_ip_count']} IP"
+                v_color = grp.get("verdict_color", "red" if grp.get("real_penetration") else "green")
+                pen_txt = "有真实穿透" if grp.get("real_penetration") else "无真实穿透"
+                atk_lines.append(
+                    f"- **{grp['anomaly_label']}**：**{grp['hit_count']}** 次（{grp['uniq_path_count']} 路径 · IP {ips_preview}） · "
+                    f"<font color='{v_color}'>**{grp.get('verdict_tag', '-')}**</font>（{pen_txt} · {grp.get('leak_risk', '-')}）"
+                )
+                if grp.get("verdict_reason"):
+                    atk_lines.append(f"  <font color='grey'>细追结论：{grp['verdict_reason']}</font>")
+                sample_limit = 2 if grp["anomaly_type"] in {"path_traversal", "forged_post"} else 1
+                for s in grp["samples"][:sample_limit]:
+                    code_bit = f"HTTP {s['http_code']}" + (
+                        f"/业务 {s['business_code']}" if s["business_code"] not in {"-", ""} else ""
+                    )
+                    ev_time = s["last_at"] if s.get("last_at", "-") != "-" else s.get("first_at", "-")
+                    atk_lines.append(
+                        f"  <font color='grey'>{ev_time} · `{s['method']} {_escape_md_inline(_truncate_path(s['path'], 58))}` · "
+                        f"{code_bit} · {s['waf_status']} · ref `{_escape_md_inline(s['ref_id'])}`</font>"
+                    )
+            elements.append(
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "background_style": pay_box_bg,
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "padding": "10px 12px",
+                            "elements": [{"tag": "markdown", "content": "\n".join(atk_lines), "text_size": "notation"}],
+                        }
+                    ],
+                }
+            )
+        else:
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": "<font color='green'>无外部攻击、路径穿越或异常探测，无真实穿透及数据泄露风险。</font>",
+                    "text_size": "notation",
+                }
+            )
+
+        # Compact channel business errors notice (operational/risk signal, never shows normal successful 200 callbacks)
+        if pay.get("callback_error_summary"):
+            err_bits = [
+                f"`{_escape_md_inline(_short_pay_path(e['path'], 38))}` ({e['http_code']}/{e['business_code']} ×{e['hit_count']})"
+                for e in pay["callback_error_summary"][:3]
+            ]
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='orange'>渠道业务报错</font>：{' · '.join(err_bits)}",
+                    "text_size": "notation",
+                }
+            )
+
+    return {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "width_mode": "fill",
+            "summary": {"content": summary_text},
+            "style": {
+                "color": {
+                    "cus-kpi-bg": {
+                        "light_mode": "rgba(31,35,41,0.04)",
+                        "dark_mode": "rgba(255,255,255,0.06)",
+                    },
+                    "cus-danger-bg": {
+                        "light_mode": "rgba(245,74,69,0.08)",
+                        "dark_mode": "rgba(245,74,69,0.16)",
+                    },
+                    "cus-warn-bg": {
+                        "light_mode": "rgba(255,136,0,0.08)",
+                        "dark_mode": "rgba(255,136,0,0.16)",
+                    },
+                }
+            },
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": "生产安全巡检"},
+            "subtitle": {"tag": "plain_text", "content": f"{display_tag} · {span_label}"},
+            "template": template,
+            "icon": {"tag": "standard_icon", "token": icon_token},
+            "text_tag_list": header_tags[:3],
+        },
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 14px 16px 14px",
+            "vertical_spacing": "12px",
+            "elements": elements,
+        },
+    }
 
 
 def render_archive_markdown(report: dict[str, Any]) -> str:
@@ -2787,7 +3963,7 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
         f"- **巡检窗口**：{report['window']['label']}",
         f"- **生成时间**：{report['generated_at']}",
         f"- **ARTEX 命中**：网关 {report['totals']['gateway_hits']} / TLS access {report['totals']['tls_access_hits']}",
-        f"- **全服务外部扫描/攻击**：{threats.get('external_service_count', 0)} 个服务（网关 {threats.get('external_gw_hits', 0)} / 应用 {threats.get('external_app_hits', 0)}）",
+        f"- **全服务外部扫描/攻击**：{threats.get('external_service_count', 0)} 个服务（网关 {threats.get('external_gw_hits', 0)} / 应用 {threats.get('external_app_hits', 0)}；细追实险 {threats.get('confirmed_risk_count', 0)} / 待确认 {threats.get('need_check_count', 0)} / 无穿透 {threats.get('safe_blocked_count', 0)}）",
         f"- **内部安全测试**：{threats.get('internal_test_service_count', 0)} 个服务（网关 {threats.get('internal_test_gw_hits', 0)} / 应用 {threats.get('internal_test_app_hits', 0)}）",
         f"- **`pay-service` 支付回调**：总计 {pay.get('total_callbacks', 0)} 次 / 外部攻击异常 {pay.get('external_attack_hits', 0)} 次（路径穿越 {pay.get('path_traversal_hits', 0)} 次）/ 渠道报错 {pay.get('callback_error_hits', 0)} 次",
         "",
@@ -2847,10 +4023,10 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
     if ext_services:
         lines.extend(
             [
-                "### 2.1 外部扫描与攻击（按服务汇总）",
+                "### 2.1 外部扫描与攻击（按服务汇总与细追结论）",
                 "",
-                "| 风险 | 服务/域名 | 关联域名 | 攻击/扫描类型 | 网关命中 | 应用命中 | 200穿透 | WAF状态 | 独立IP |",
-                "| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: |",
+                "| 风险 | 服务/域名 | 关联域名 | 攻击/扫描类型 | 网关命中 | 应用命中 | 200命中 | WAF状态 | 细追结论 | 泄露风险 | 独立IP |",
+                "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: |",
             ]
         )
         for item in ext_services:
@@ -2858,11 +4034,16 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
                 f"| {SEVERITY_BADGE.get(item['severity'], item['severity'])} | `{item['service']}` | "
                 f"{', '.join(item['authorities'][:3]) or '-'} | {', '.join(item['categories'])} | "
                 f"{item['gw_hits']} | {item['app_hits']} | {item['http_200_hits']} | "
-                f"{item['waf_status']} | {item['uniq_ip_count']} |"
+                f"{item['waf_status']} | {item.get('verdict_tag', '-')} | {item.get('leak_risk', '-')} | {item['uniq_ip_count']} |"
             )
         lines.append("")
         for item in ext_services:
             lines.append(f"#### `{item['service']}`（{', '.join(item['categories'])}）")
+            if item.get("verdict_tag"):
+                pen_txt = "有真实穿透" if item.get("real_penetration") else "无真实穿透"
+                lines.append(
+                    f"- **细追结论**：`{item['verdict_tag']}`（{pen_txt} · 数据泄露风险：{item.get('leak_risk', '-')}）— {item.get('verdict_reason', '-')}"
+                )
             lines.append(
                 f"- 时段：{item['first_at']} ~ {item['last_at']} | 来源 IP：{', '.join(item['source_ips']) or '-'} | "
                 f"HTTP 码：{_format_code_counts(item['http_codes'])}"
@@ -2908,6 +4089,17 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(f"- **渠道业务报错**：{pay['callback_error_hits']} 次")
         lines.append("")
+
+        if pay.get("attack_groups"):
+            lines.extend(["### 3.0 支付回调异常细追结论", ""])
+            for grp in pay["attack_groups"]:
+                actor = "内部测试" if grp["actor_type"] == "internal_test" else "外部"
+                pen_txt = "有真实穿透" if grp.get("real_penetration") else "无真实穿透"
+                lines.append(
+                    f"- [{actor}] **{grp['anomaly_label']}**（{grp['hit_count']} 次）→ `{grp.get('verdict_tag', '-')}`"
+                    f"（{pen_txt} · {grp.get('leak_risk', '-')}）：{grp.get('verdict_reason', '-')}"
+                )
+            lines.append("")
 
         if pay["attack_events"]:
             lines.extend(
@@ -3022,33 +4214,7 @@ class LarkNotifier:
         self.recipient_open_id = recipient_open_id
         self.timeout_seconds = timeout_seconds
 
-    def send_markdown(
-        self,
-        markdown: str,
-        *,
-        idempotency_key: str,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        if len(idempotency_key) > 50:
-            raise ValueError("idempotency_key 长度不能超过 50")
-        cmd = [
-            self.lark_cli_binary,
-            "im",
-            "+messages-send",
-            "--as",
-            "bot",
-            "--user-id",
-            self.recipient_open_id,
-            "--markdown",
-            "-",
-            "--idempotency-key",
-            idempotency_key,
-            "--format",
-            "json",
-        ]
-        if dry_run:
-            cmd.append("--dry-run")
-
+    def _run_send(self, cmd: list[str], stdin_payload: str, *, dry_run: bool) -> dict[str, Any]:
         extra_env = {
             "LARK_CLI_NO_PROXY_WARN": "1",
             "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
@@ -3057,7 +4223,7 @@ class LarkNotifier:
         try:
             proc = subprocess.run(
                 cmd,
-                input=markdown,
+                input=stdin_payload,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
@@ -3102,6 +4268,64 @@ class LarkNotifier:
             "chat_id": data.get("chat_id"),
             "create_time": data.get("create_time"),
         }
+
+    def send_card(
+        self,
+        card: dict[str, Any],
+        *,
+        idempotency_key: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if len(idempotency_key) > 50:
+            raise ValueError("idempotency_key 长度不能超过 50")
+        cmd = [
+            self.lark_cli_binary,
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            self.recipient_open_id,
+            "--msg-type",
+            "interactive",
+            "--content",
+            "-",
+            "--idempotency-key",
+            idempotency_key,
+            "--format",
+            "json",
+        ]
+        if dry_run:
+            cmd.append("--dry-run")
+        return self._run_send(cmd, json.dumps(card, ensure_ascii=False), dry_run=dry_run)
+
+    def send_markdown(
+        self,
+        markdown: str,
+        *,
+        idempotency_key: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if len(idempotency_key) > 50:
+            raise ValueError("idempotency_key 长度不能超过 50")
+        cmd = [
+            self.lark_cli_binary,
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            self.recipient_open_id,
+            "--markdown",
+            "-",
+            "--idempotency-key",
+            idempotency_key,
+            "--format",
+            "json",
+        ]
+        if dry_run:
+            cmd.append("--dry-run")
+        return self._run_send(cmd, markdown, dry_run=dry_run)
 
 
 def _parse_json_envelope(text: str) -> dict[str, Any] | None:
@@ -3182,6 +4406,8 @@ def run_monitor(
         suffix = "-preview" if dry_run else ""
         md_path, json_path = write_archive(report, archive_dir=archive_dir, suffix=suffix)
         feishu_markdown = render_feishu_markdown(report, archive_path=md_path)
+        feishu_card = render_feishu_card(report)
+        card_json = json.dumps(feishu_card, ensure_ascii=False, sort_keys=True)
 
         slot_key = window.effective_slot_key
         delivery: dict[str, Any] = {
@@ -3191,13 +4417,18 @@ def run_monitor(
             "alert_level": report.get("alert_level"),
             "archive_md": str(md_path),
             "archive_json": str(json_path),
-            "markdown_sha256": hashlib.sha256(feishu_markdown.encode("utf-8")).hexdigest(),
+            "card_sha256": hashlib.sha256(card_json.encode("utf-8")).hexdigest(),
         }
 
         if no_send or notifier is None:
             delivery["status"] = "skipped_no_send"
             exit_code = 2 if report["partial"] else 0
-            return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, exit_code
+            return {
+                **delivery,
+                "report": report,
+                "feishu_card": feishu_card,
+                "feishu_markdown": feishu_markdown,
+            }, exit_code
 
         use_formal_ledger = window.is_formal_daily and not dry_run
         existing = load_delivery_record(slot_key, delivery_dir=delivery_dir) if use_formal_ledger else None
@@ -3207,20 +4438,33 @@ def run_monitor(
                 delivery["status"] = "already_sent"
                 delivery["message_id"] = existing.get("message_id")
                 exit_code = 2 if report["partial"] else 0
-                return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, exit_code
+                return {
+                    **delivery,
+                    "report": report,
+                    "feishu_card": feishu_card,
+                    "feishu_markdown": feishu_markdown,
+                }, exit_code
             if prev_status == "delivery_unknown":
                 delivery["status"] = "blocked_delivery_unknown"
                 delivery["error"] = "前次飞书发送结果未知，未自动重发；核对飞书后可加 --force-send 补发"
-                return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, 2
+                return {
+                    **delivery,
+                    "report": report,
+                    "feishu_card": feishu_card,
+                    "feishu_markdown": feishu_markdown,
+                }, 2
 
         salt = datetime.now(TIMEZONE).isoformat() if (force_send or not use_formal_ledger) else ""
-        idem_key = make_idempotency_key(slot_key, feishu_markdown, salt=salt)
+        idem_key = make_idempotency_key(slot_key, card_json, salt=salt)
         delivery["idempotency_key"] = idem_key
         delivery["recipient_open_id"] = notifier.recipient_open_id
         delivery["formal_schedule"] = use_formal_ledger
 
         try:
-            sent = notifier.send_markdown(feishu_markdown, idempotency_key=idem_key, dry_run=dry_run)
+            if hasattr(notifier, "send_card"):
+                sent = notifier.send_card(feishu_card, idempotency_key=idem_key, dry_run=dry_run)
+            else:
+                sent = notifier.send_markdown(feishu_markdown, idempotency_key=idem_key, dry_run=dry_run)
         except DeliveryError as exc:
             delivery["status"] = "delivery_unknown" if exc.uncertain else "failed"
             delivery["error"] = str(exc)
@@ -3229,7 +4473,12 @@ def run_monitor(
                 save_delivery_record(slot_key, delivery, delivery_dir=delivery_dir)
             elif not dry_run:
                 save_delivery_record(f"{slot_key}-manual", delivery, delivery_dir=delivery_dir)
-            return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, 1
+            return {
+                **delivery,
+                "report": report,
+                "feishu_card": feishu_card,
+                "feishu_markdown": feishu_markdown,
+            }, 1
 
         delivery["status"] = "dry_run" if dry_run else "sent"
         delivery["message_id"] = sent.get("message_id")
@@ -3241,7 +4490,12 @@ def run_monitor(
             save_delivery_record(f"{slot_key}-manual", delivery, delivery_dir=delivery_dir)
 
         exit_code = 2 if report["partial"] else 0
-        return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, exit_code
+        return {
+            **delivery,
+            "report": report,
+            "feishu_card": feishu_card,
+            "feishu_markdown": feishu_markdown,
+        }, exit_code
 
 
 def _resolve_binary(explicit: str | None, name: str) -> str:
@@ -3323,8 +4577,8 @@ def main(argv: list[str] | None = None) -> int:
         if grafana_client is not None:
             grafana_client.close()
 
-    if args.print_message and "feishu_markdown" in outcome:
-        print(outcome["feishu_markdown"], file=sys.stderr)
+    if args.print_message and "feishu_card" in outcome:
+        print(json.dumps(outcome["feishu_card"], ensure_ascii=False, indent=2), file=sys.stderr)
 
     totals = outcome.get("report", {}).get("totals", {})
     summary = {
@@ -3338,6 +4592,9 @@ def main(argv: list[str] | None = None) -> int:
         "tls_access_hits": totals.get("tls_access_hits"),
         "external_threat_services": totals.get("external_threat_services"),
         "external_threat_hits": totals.get("external_threat_hits"),
+        "confirmed_risk_services": totals.get("confirmed_risk_services"),
+        "need_check_services": totals.get("need_check_services"),
+        "safe_blocked_services": totals.get("safe_blocked_services"),
         "internal_test_services": totals.get("internal_test_services"),
         "pay_callback_total": totals.get("pay_callback_total"),
         "pay_callback_attack_hits": totals.get("pay_callback_attack_hits"),

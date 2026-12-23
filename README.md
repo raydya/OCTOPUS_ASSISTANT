@@ -107,8 +107,8 @@ docker compose stop
 - **监控维度**：
   1. **ARTEX 专项渗透**：公网入口域名 → Istio 网关与路由 → 上游服务、WAF 经过/绕过状态、穿透波及内部下游服务及代表性证据。
   2. **全服务扫描与攻击统计（所有服务）**：识别常见扫描器与红队 UA（`gobuster`/`nmap`/`sqlmap`/`nikto`/`nuclei`/`zgrab`/`censys`/`paloaltonetworks` 等）、双/单编码路径穿越（`%252e`/`..%252f`/`%2e%2e`）、敏感端点/漏洞路径探测（`actuator/{env,heapdump,beans,mappings}`、`/stats/prometheus`、`/.env`、`/.git`、`wp-*`/`phpmyadmin`/`geoserver`/`nacos`/`druid`/`swagger`/`jndi:`/`etc/passwd`）及高频多路径 4xx 目录爆破；自动区分**外部攻击/扫描**与**内部安全测试**（如 `ahs-security-test-*`），按风险等级和是否出现 `HTTP 200` 穿透排序汇总所有受影响服务。
-  3. **`pay-service` 支付回调专项统计（单独列出）**：同时核验网关入口（`3rdgate.aihuishou.com` `third-gateway` 路由 `pay-service-1174` `/pay-service-notify/`）与 `pay-service` 应用日志（`/pay-service/notification/`），前置告警路径穿越绕过、疑似伪造 POST、非 POST 枚举回调接口、已废弃/`TESTMCH` 探测及网关拦截的 `/pay-service/*` 探测，单独归类正常支付渠道的业务报错（如 `status_code=500`），并按支付渠道（宝付/通联/平安/京东/微信/支付宝等）汇总本窗口回调量与来源 IP。
-- **容错与归档**：复用本机 `ve`、`lark-cli` 及 `~/.gemini/config/mcp_config.json` 中的 Grafana 配置，不把任何密钥写入代码或 plist；若任意数据源或子查询失败/不完整，明确告警且不伪装为 0 命中；每小时完整明细按时段归档在 `tmp/artex-monitor/artex-YYYY-MM-DD-HH.{md,json}`，调度日志与按小时幂等投递记录保存在 `.data/artex-monitor/`。
+  3. **`pay-service` 支付回调安全与风险（单独列出）**：同时核验网关入口（`3rdgate.aihuishou.com` `third-gateway` 路由 `pay-service-1174` `/pay-service-notify/`）与 `pay-service` 应用日志（`/pay-service/notification/`），飞书推送仅聚焦安全与风险（路径穿越绕过、疑似伪造 POST、非 POST 枚举回调接口、已废弃/`TESTMCH` 探测、网关拦截的 `/pay-service/*` 探测及渠道业务报错），不展示正常成功回调流水（完整按渠道回调明细仅静默保留在本地归档）。
+- **卡片呈现、自动细追研判与归档**：对每个外部受扫服务与 `pay-service` 回调异常组自动执行穿透与数据泄露研判（交叉核对 TLS 应用层实返码/业务码、网关路由与裸 IP 未路由 404、`js-service`/OSS 前端 SPA 响应字节与首页基线），逐项输出明确结论（`有穿透·查泄露` / `200·待确认` / `无穿透·SPA兜底` / `无穿透·应用拦截` / `无穿透·网关拦截`）并动态校准卡片告警等级与配色；通过飞书互动卡片 2.0（`--msg-type interactive`）发送结构化暗/浅色自适应报表（研判校准状态头部 + 4 列 KPI 指标卡 + 实险优先核查块 + 5 列全服务细追表格 + 可折叠逐项细追结论与证据/内部测试 + `pay-service` 支付回调安全风险区），仅在数据源异常时展示异常提示，不输出冗长数据源核验列表、正常支付回调表或本地路径；每小时完整明细静默归档在 `tmp/artex-monitor/artex-YYYY-MM-DD-HH.{md,json}`，调度日志与按小时幂等投递记录保存在 `.data/artex-monitor/`。
 
 ```bash
 # 试跑上一个整点 1 小时扫描并预览飞书消息（不实际发消息）

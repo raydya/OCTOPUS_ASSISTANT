@@ -104,6 +104,8 @@ class FakeGrafanaClient:
             return "pay_notify"
         if tls_query == am.GATEWAY_PAY_PROBE_QUERY:
             return "pay_probe"
+        if "split_part(path, '?', 1) IN ('/', '/index.html')" in tls_query:
+            return "spa_baseline"
         return "primary"
 
     def query(self, datasource_uid, tls_query, window):
@@ -122,6 +124,19 @@ class FakeNotifier:
         self.error = error
         self.uncertain = uncertain
         self.calls = []
+
+    def send_card(self, card, *, idempotency_key, dry_run=False):
+        self.calls.append({"card": card, "idempotency_key": idempotency_key, "dry_run": dry_run})
+        if self.error:
+            raise am.DeliveryError(self.error, uncertain=self.uncertain)
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "identity": "bot",
+            "message_id": None if dry_run else f"om_msg_{len(self.calls)}",
+            "chat_id": None if dry_run else "oc_p2p_1",
+            "create_time": "1797480001",
+        }
 
     def send_markdown(self, markdown, *, idempotency_key, dry_run=False):
         self.calls.append({"markdown": markdown, "idempotency_key": idempotency_key, "dry_run": dry_run})
@@ -692,23 +707,46 @@ def test_all_service_threats_and_pay_service_callback_report(tmp_path):
     assert "short-url-service" in ext_names
     assert "cooperator-openapi" in int_names
     assert "golden-gate-service" in int_names
-    # pay-service critical traversal must rank at top
+    # pay-service critical traversal must rank at top with confirmed_risk verdict
     assert ext_names[0] == "pay-service"
+    by_svc = {item["service"]: item for item in threats["external_services"]}
+    assert by_svc["pay-service"]["verdict_code"] == "confirmed_risk"
+    assert by_svc["pay-service"]["real_penetration"] is True
+    assert by_svc["pay-service"]["leak_risk"] == "高风险"
+    assert by_svc["short-url-service"]["verdict_code"] == "need_check"
+    assert by_svc["short-url-service"]["real_penetration"] is True
+    assert by_svc["short-url-service"]["leak_risk"] == "待确认"
+    assert by_svc["golden-gate-service"]["verdict_code"] == "gw_blocked"
+    assert by_svc["golden-gate-service"]["real_penetration"] is False
+    assert by_svc["golden-gate-service"]["leak_risk"] == "无泄露风险"
+    assert threats["confirmed_risk_count"] == 1
+    assert threats["need_check_count"] == 1
+    assert threats["safe_blocked_count"] == 1
 
-    # Dedicated pay-service payment callback metrics
+    # Dedicated pay-service payment callback metrics & per-group forensic verdicts
     pay = report["pay_service_callbacks"]
     assert pay["total_callbacks"] == 9825 + 6450  # internal BI decrypt excluded
     assert pay["path_traversal_hits"] == 2  # 1 app + 1 gw
     assert pay["external_attack_hits"] == 5  # 2 traversal + 1 quickPay + 2 gateway 404 probe (legit JD 302 & AllinPay 500 excluded)
     assert pay["callback_error_hits"] == 18
     assert len(pay["callback_error_summary"]) == 1
+    pay_groups = {g["anomaly_type"]: g for g in pay["attack_groups"]}
+    assert pay_groups["path_traversal"]["verdict_code"] == "confirmed_risk"
+    assert pay_groups["path_traversal"]["real_penetration"] is True
+    assert pay_groups["path_traversal"]["leak_risk"] == "高风险"
+    assert pay_groups["deprecated_or_fuzz"]["verdict_code"] == "app_rejected"
+    assert pay_groups["deprecated_or_fuzz"]["real_penetration"] is False
+    assert pay_groups["gateway_probe"]["verdict_code"] == "gw_blocked"
+    assert pay_groups["gateway_probe"]["real_penetration"] is False
 
     md = outcome["feishu_markdown"]
     assert "全服务扫描与攻击统计（所有服务）" in md
-    assert "`pay-service` 支付回调专项统计（单独列出）" in md
+    assert "`pay-service` 支付回调安全与风险（单独列出）" in md
     assert "路径穿越绕过" in md
-    assert "宝付 (baofu)" in md
-    assert "通联 (allin-pay)" in md
+    assert "有穿透·查泄露" in md
+    # Normal successful callbacks must NOT clutter Feishu push (archived locally only)
+    assert "宝付 (baofu)" not in md
+    assert "通联 (allin-pay)" not in md
     assert "内部安全测试" in md
     assert "allin-pay/recharge/notify" in md
     assert "jd/tradePay/page" not in md
@@ -716,7 +754,352 @@ def test_all_service_threats_and_pay_service_callback_report(tmp_path):
     archive_md = (tmp_path / "archive" / "artex-2026-12-23-12.md").read_text(encoding="utf-8")
     assert "## 二、全服务扫描与攻击统计（所有服务）" in archive_md
     assert "## 三、`pay-service` 支付回调专项统计" in archive_md
+    assert "宝付 (baofu)" in archive_md
     assert "deadbeef11112222" in archive_md
+    assert "有穿透·查泄露" in archive_md
+
+    # Verify Card 2.0 layout: 5-column non-clipping table, NO successful pay callback table, NO 数据源核验/完整归档!
+    card = outcome["feishu_card"]
+    card_json = json.dumps(card, ensure_ascii=False)
+    assert card["schema"] == "2.0"
+    assert card["config"]["width_mode"] == "fill"
+    assert card["header"]["template"] == "red"
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "高危·有真实穿透"
+    assert "数据源核验" not in card_json
+    assert "完整归档" not in card_json
+    assert "artex-2026-12-23" not in card_json
+    assert "数据源核验" not in md
+    assert "完整归档" not in md
+    top_tags = [el["tag"] for el in card["body"]["elements"]]
+    assert top_tags.count("table") == 1
+    assert "collapsible_panel" in top_tags
+    ext_table = [el for el in card["body"]["elements"] if el["tag"] == "table"][0]
+    assert [col["name"] for col in ext_table["columns"]] == ["risk", "service", "category", "hits", "verdict"]
+    assert "路径穿越绕过" in card_json
+    assert "有穿透·查泄露" in card_json
+    assert "pay-service 回调风险" in card_json
+    assert "宝付" not in card_json
+    assert "通联" not in card_json
+    assert "allin-pay/recharge/notify" in card_json
+
+
+def test_merges_k8s_and_topic_names_and_filters_internal_pod_swagger(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 23, 16, 0, 5, tzinfo=am.TIMEZONE))
+    tls = FakeTlsClient(
+        exploit_path_rows=[
+            # Same public authority open.aihuishou.com as GW ahs-xiaomi-service -> must merge!
+            {
+                "topic": "ahs-xiaomi",
+                "host": "open.aihuishou.com",
+                "httpMethod": "GET",
+                "base_path": "/ahs-xiaomi/open-api/nacos/",
+                "httpCode": "401",
+                "cnt": "7",
+                "uniq_ip": "1",
+                "first_t": "2026-12-23 15:28:10",
+                "last_t": "2026-12-23 15:28:11",
+                "sample_ip": "116.196.95.202",
+                "sample_ua": "Mozilla/5.0 Chrome/120",
+                "sample_path": "/ahs-xiaomi/open-api/nacos/",
+                "sample_trace": "[1111aaaa2222bbbb,1],normal",
+            },
+            # Internal pod-to-pod OpenAPI fetch (cluster.local + IP=-) -> must be ignored!
+            {
+                "topic": "recycle-business-center",
+                "host": "recycle-business-center.java-service.svc.cluster.local:8080",
+                "httpMethod": "GET",
+                "base_path": "/recycle-business-center/v3/api-docs",
+                "httpCode": "200",
+                "cnt": "1",
+                "uniq_ip": "0",
+                "first_t": "2026-12-23 15:18:48",
+                "last_t": "2026-12-23 15:18:48",
+                "sample_ip": "-",
+                "sample_ua": "Java/1.8.0_332",
+                "sample_path": "/recycle-business-center/v3/api-docs",
+                "sample_trace": "[9999aaaa8888bbbb,1],normal",
+            },
+        ]
+    )
+    grafana = FakeGrafanaClient(
+        responses={
+            ("dfxosjify1og0e", "exploit_paths"): [
+                {
+                    "app": "open-gateway",
+                    "authority": "open.aihuishou.com",
+                    "route_name": "ahs-xiaomi-route",
+                    "upstream_cluster": "outbound|8080|v1|ahs-xiaomi-service.java-service.svc.cluster.local",
+                    "method": "GET",
+                    "base_path": "/nacos",
+                    "response_code": "401",
+                    "status_code": "401",
+                    "cnt": "7",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010890000",
+                    "last_ms": "1798010891000",
+                    "sample_ip": "116.196.95.202",
+                    "sample_ua": "Mozilla/5.0 Chrome/120",
+                    "sample_path": "/nacos",
+                    "sample_request_id": "req-nacos-1",
+                }
+            ]
+        }
+    )
+    outcome, code = am.run_monitor(
+        window=win,
+        tls_client=tls,
+        grafana_client=grafana,
+        notifier=None,
+        no_send=True,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code == 0
+    ext_services = outcome["report"]["all_service_threats"]["external_services"]
+    names = [item["service"] for item in ext_services]
+    assert names == ["ahs-xiaomi-service"]
+    assert ext_services[0]["gw_hits"] == 7
+    assert ext_services[0]["app_hits"] == 7
+    assert ext_services[0]["verdict_code"] == "app_rejected"
+    assert ext_services[0]["real_penetration"] is False
+    assert ext_services[0]["leak_risk"] == "无泄露风险"
+
+
+def test_forensic_verdicts_spa_fallback_bare_ip_and_business_404_render_calm_card(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 23, 16, 0, 5, tzinfo=am.TIMEZONE))
+    tls = FakeTlsClient(
+        exploit_path_rows=[
+            # sj-api returns HTTP 200 with business responseCode=404 -> app_rejected (no real penetration!)
+            {
+                "topic": "sj-api",
+                "host": "sj-api.aihuishou.com",
+                "httpMethod": "GET",
+                "base_path": "/sj-api/notify/%252e%252e/user/info",
+                "httpCode": "200",
+                "sample_response_code": "404",
+                "cnt": "2",
+                "uniq_ip": "1",
+                "first_t": "2026-12-23 15:20:00",
+                "last_t": "2026-12-23 15:20:01",
+                "sample_ip": "1.2.3.4",
+                "sample_ua": "Mozilla/5.0 Chrome/120",
+                "sample_path": "/sj-api/notify/%252e%252e/user/info",
+                "sample_trace": "[aaaa2222bbbb3333,1],normal",
+            }
+        ]
+    )
+    grafana = FakeGrafanaClient(
+        responses={
+            ("dfxosjify1og0e", "exploit_paths"): [
+                # 1. pay-h5 SPA matching homepage baseline 1718B
+                {
+                    "app": "fe-gateway",
+                    "authority": "pay.aihuishou.com",
+                    "route_name": "pay-h5-3150",
+                    "upstream_cluster": "outbound|8080|jke-normal|pay-h5.js-service.svc.cluster.local",
+                    "method": "GET",
+                    "base_path": "/nacos/v1/auth/users",
+                    "response_code": "200",
+                    "status_code": "",
+                    "cnt": "3",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010890000",
+                    "last_ms": "1798010891000",
+                    "sample_ip": "116.196.95.202",
+                    "sample_ua": "Mozilla/5.0 Chrome/120",
+                    "sample_path": "/nacos/v1/auth/users",
+                    "sample_bytes": "1718",
+                    "sample_request_id": "req-payh5-1",
+                },
+                # 2. enterprise-website SPA without homepage 200 baseline, uniform 1312B across 2 paths
+                {
+                    "app": "fe-gateway",
+                    "authority": "www.atrenew.com",
+                    "route_name": "enterprise-website-3057",
+                    "upstream_cluster": "outbound|8080|jke-normal|enterprise-website.js-service.svc.cluster.local",
+                    "method": "GET",
+                    "base_path": "/swagger/",
+                    "response_code": "200",
+                    "status_code": "",
+                    "cnt": "1",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010890000",
+                    "last_ms": "1798010890000",
+                    "sample_ip": "127.0.0.1",
+                    "sample_ua": "curl/8.7.1",
+                    "sample_path": "/swagger/",
+                    "sample_bytes": "1312",
+                    "sample_request_id": "req-ew-1",
+                },
+                {
+                    "app": "fe-gateway",
+                    "authority": "www.atrenew.com",
+                    "route_name": "enterprise-website-3057",
+                    "upstream_cluster": "outbound|8080|jke-normal|enterprise-website.js-service.svc.cluster.local",
+                    "method": "GET",
+                    "base_path": "/wp-login.php",
+                    "response_code": "200",
+                    "status_code": "",
+                    "cnt": "1",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010891000",
+                    "last_ms": "1798010891000",
+                    "sample_ip": "127.0.0.1",
+                    "sample_ua": "curl/8.7.1",
+                    "sample_path": "/wp-login.php",
+                    "sample_bytes": "1312",
+                    "sample_request_id": "req-ew-2",
+                },
+                # 3. Bare IP unrouted 404
+                {
+                    "app": "sun-gateway",
+                    "authority": "47.75.120.243",
+                    "route_name": "null",
+                    "upstream_cluster": "null",
+                    "method": "GET",
+                    "base_path": "/.env",
+                    "response_code": "404",
+                    "status_code": "",
+                    "cnt": "1",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "1",
+                    "first_ms": "1798010892000",
+                    "last_ms": "1798010892000",
+                    "sample_ip": "101.132.133.195",
+                    "sample_ua": "curl/8.0",
+                    "sample_path": "/.env",
+                    "sample_bytes": "0",
+                    "sample_request_id": "req-bareip-1",
+                },
+                # 4. Matching GW 200 row for sj-api whose TLS access row proved responseCode=404
+                {
+                    "app": "api-gateway",
+                    "authority": "sj-api.aihuishou.com",
+                    "route_name": "sj-api-route",
+                    "upstream_cluster": "outbound|8080|v1|sj-api.java-service.svc.cluster.local",
+                    "method": "GET",
+                    "base_path": "/sj-api/notify/%252e%252e/user/info",
+                    "response_code": "200",
+                    "status_code": "",
+                    "cnt": "2",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010893000",
+                    "last_ms": "1798010894000",
+                    "sample_ip": "1.2.3.4",
+                    "sample_ua": "Mozilla/5.0 Chrome/120",
+                    "sample_path": "/sj-api/notify/%252e%252e/user/info",
+                    "sample_bytes": "64",
+                    "sample_request_id": "req-sjapi-1",
+                },
+            ],
+            ("dfxosjify1og0e", "spa_baseline"): [
+                {"authority": "pay.aihuishou.com", "bytes_sent": "1718", "cnt": "200"},
+            ],
+        }
+    )
+
+    outcome, code = am.run_monitor(
+        window=win,
+        tls_client=tls,
+        grafana_client=grafana,
+        notifier=None,
+        no_send=True,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code == 0
+    threats = outcome["report"]["all_service_threats"]
+    assert threats["confirmed_risk_count"] == 0
+    assert threats["need_check_count"] == 0
+    assert threats["safe_blocked_count"] == 4
+    by_svc = {item["service"]: item for item in threats["external_services"]}
+
+    assert by_svc["pay-h5"]["verdict_code"] == "spa_fallback"
+    assert by_svc["pay-h5"]["real_penetration"] is False
+    assert "1,718B" in by_svc["pay-h5"]["verdict_reason"]
+
+    assert by_svc["enterprise-website"]["verdict_code"] == "spa_fallback"
+    assert by_svc["enterprise-website"]["real_penetration"] is False
+    assert "1,312B" in by_svc["enterprise-website"]["verdict_reason"]
+
+    assert by_svc["47.75.120.243"]["verdict_code"] == "gw_blocked"
+    assert by_svc["47.75.120.243"]["real_penetration"] is False
+    assert "裸 IP" in by_svc["47.75.120.243"]["verdict_reason"]
+
+    assert by_svc["sj-api"]["verdict_code"] == "app_rejected"
+    assert by_svc["sj-api"]["real_penetration"] is False
+    assert by_svc["sj-api"]["leak_risk"] == "无泄露风险"
+
+    # Card uses calm turquoise header when 100% of external scans are verified safe
+    card = outcome["feishu_card"]
+    card_json = json.dumps(card, ensure_ascii=False)
+    assert card["header"]["template"] == "turquoise"
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "有扫描·无穿透"
+    assert "0 实险 · 全部无穿透" in card_json
+    ext_table = [el for el in card["body"]["elements"] if el["tag"] == "table"][0]
+    assert [col["name"] for col in ext_table["columns"]] == ["risk", "service", "category", "hits", "verdict"]
+    assert "(SPA)" in card_json
+    assert "无穿透·SPA兜底" in card_json
+    assert "无穿透·网关拦截" in card_json
+    assert "无穿透·应用拦截" in card_json
+    assert "展开逐项细追结论与日志证据" in card_json
+
+
+def test_oss_sensitive_file_200_without_baseline_triggers_need_check(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 23, 16, 0, 5, tzinfo=am.TIMEZONE))
+    grafana = FakeGrafanaClient(
+        responses={
+            ("dfxosjify1og0e", "exploit_paths"): [
+                {
+                    "app": "fe-gateway",
+                    "authority": "aihuishou-internal.oss-cn-hangzhou.aliyuncs.com",
+                    "route_name": "oss-route-1",
+                    "upstream_cluster": "outbound|443||aihuishou-internal.oss-cn-hangzhou.aliyuncs.com",
+                    "method": "GET",
+                    "base_path": "/.env",
+                    "response_code": "200",
+                    "status_code": "",
+                    "cnt": "1",
+                    "uniq_ip": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798010890000",
+                    "last_ms": "1798010890000",
+                    "sample_ip": "8.8.8.8",
+                    "sample_ua": "curl/8.0",
+                    "sample_path": "/.env",
+                    "sample_bytes": "2048",
+                    "sample_request_id": "req-oss-env",
+                }
+            ],
+            ("dfxosjify1og0e", "spa_baseline"): [
+                {"authority": "aihuishou-internal.oss-cn-hangzhou.aliyuncs.com", "bytes_sent": "712", "cnt": "100"},
+            ],
+        }
+    )
+    outcome, code = am.run_monitor(
+        window=win,
+        tls_client=FakeTlsClient(),
+        grafana_client=grafana,
+        notifier=None,
+        no_send=True,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code == 0
+    item = outcome["report"]["all_service_threats"]["external_services"][0]
+    assert item["verdict_code"] == "need_check"
+    assert item["real_penetration"] is True
+    assert item["leak_risk"] == "待确认"
+    assert outcome["feishu_card"]["header"]["template"] == "orange"
+    assert outcome["feishu_card"]["header"]["text_tag_list"][0]["text"]["content"] == "200·待确认"
 
 
 def test_internal_test_only_uses_distinct_alert_level(tmp_path):
@@ -786,8 +1169,11 @@ def test_clean_scan_still_sends_daily_brief_with_pay_callback_stats(tmp_path):
     assert outcome["status"] == "sent"
     assert "未发现攻击" in outcome["feishu_markdown"]
     assert "0 命中" in outcome["feishu_markdown"]
-    assert "`pay-service` 支付回调专项统计（单独列出）" in outcome["feishu_markdown"]
-    assert "微信支付 (wechat)" in outcome["feishu_markdown"]
+    assert "`pay-service` 支付回调安全与风险（单独列出）" in outcome["feishu_markdown"]
+    assert "微信支付 (wechat)" not in outcome["feishu_markdown"]
+    card_json = json.dumps(outcome["feishu_card"], ensure_ascii=False)
+    assert "微信支付" not in card_json
+    assert "无外部攻击、路径穿越或异常探测" in card_json
     assert len(notifier.calls) == 1
 
 
@@ -965,6 +1351,15 @@ def test_lark_notifier_checks_ok_contract_and_uses_bot_stdin(monkeypatch):
     assert "--markdown" in seen["argv"]
     assert seen["argv"][seen["argv"].index("--markdown") + 1] == "-"
     assert seen["input"] == "hello **artex**"
+
+    # Interactive Card 2.0 path uses --msg-type interactive --content -
+    card_res = notifier.send_card({"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "ok"}}}, idempotency_key="artex-20261217-fedcba654321")
+    assert card_res["message_id"] == "om_123"
+    assert "--msg-type" in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--msg-type") + 1] == "interactive"
+    assert "--content" in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--content") + 1] == "-"
+    assert json.loads(seen["input"])["schema"] == "2.0"
 
     # Non-ok envelope must raise even if exit code were 0
     monkeypatch.setattr(
