@@ -33,7 +33,7 @@ def task(tmp_path, monkeypatch):
             "--recipient",
             schedule.DEFAULT_RECIPIENT_OPEN_ID,
         ],
-        "StartCalendarInterval": {"Hour": 12, "Minute": 0},
+        "StartCalendarInterval": {"Minute": 0},
         "RunAtLoad": False,
     }
     return target, definition
@@ -117,7 +117,7 @@ def test_install_retries_registration_and_sets_0600(task, monkeypatch):
     assert target.stat().st_mode & 0o777 == 0o600
 
 
-def test_status_reports_noon_schedule_without_leaking_env(task, monkeypatch):
+def test_status_reports_hourly_schedule_without_leaking_env(task, monkeypatch):
     target, definition = task
     existing(target, definition)
     output = (
@@ -131,9 +131,9 @@ def test_status_reports_noon_schedule_without_leaking_env(task, monkeypatch):
     )
     result = schedule.status(SERVICE, target)
     assert result["registered"] is True
-    assert result["schedule"] == "daily 12:00 Asia/Shanghai"
+    assert result["schedule"] == "hourly at :00 Asia/Shanghai"
     assert result["last_exit_code"] == 0
-    assert result["next_scheduled_at"].endswith("T12:00:00+08:00")
+    assert result["next_scheduled_at"].endswith(":00:00+08:00")
     assert "private" not in json.dumps(result)
     assert "SECRET_TOKEN" not in json.dumps(result)
 
@@ -156,7 +156,7 @@ def test_definition_resolves_cli_paths_without_secrets(task):
         recipient_open_id=schedule.DEFAULT_RECIPIENT_OPEN_ID,
     )
     assert definition["Label"] == schedule.LABEL
-    assert definition["StartCalendarInterval"] == {"Hour": 12, "Minute": 0}
+    assert definition["StartCalendarInterval"] == {"Minute": 0}
     assert definition["RunAtLoad"] is False
     assert definition["ProcessType"] == "Standard"
     assert "KeepAlive" not in definition

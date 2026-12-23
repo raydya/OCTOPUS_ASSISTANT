@@ -1,4 +1,4 @@
-"""Manage the daily 12:00 Asia/Shanghai security & pay-service callback scan LaunchAgent on this Mac."""
+"""Manage the hourly (:00 Asia/Shanghai) security & pay-service callback scan LaunchAgent on this Mac."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ TIMEZONE = "Asia/Shanghai"
 LOCALTIME = Path("/etc/localtime")
 DEFAULT_RECIPIENT_OPEN_ID = "ou_b89c9e16a3f9fb0ebd6509ab701af391"
 OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]{1,128}$")
-SCHEDULE = {"Hour": 12, "Minute": 0}
+SCHEDULE = {"Minute": 0}
 RETRY_ATTEMPTS = 40
 RETRY_INTERVAL_SECONDS = 0.25
 
@@ -159,16 +159,16 @@ def status(service: str, target: Path) -> dict:
     next_run = None
     if state["registered"] and owned and expected_schedule and timezone == TIMEZONE:
         now = datetime.now(ZoneInfo(TIMEZONE))
-        upcoming = now.replace(hour=SCHEDULE["Hour"], minute=SCHEDULE["Minute"], second=0, microsecond=0)
+        upcoming = now.replace(minute=SCHEDULE["Minute"], second=0, microsecond=0)
         if upcoming <= now:
-            upcoming += timedelta(days=1)
+            upcoming += timedelta(hours=1)
         next_run = upcoming.isoformat()
     return {
         "label": LABEL,
         "registered": state["registered"],
         "owned_configuration": owned,
         "system_timezone": timezone,
-        "schedule": "daily 12:00 Asia/Shanghai" if expected_schedule else None,
+        "schedule": "hourly at :00 Asia/Shanghai" if expected_schedule else None,
         "next_scheduled_at": next_run,
         **{key: state[key] for key in ("state", "pid", "runs", "last_exit_code") if key in state},
     }

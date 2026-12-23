@@ -1,4 +1,4 @@
-"""Daily security scan across TLS access & Istio gateway logs with Feishu reporting.
+"""Hourly security scan across TLS access & Istio gateway logs with Feishu reporting.
 
 Monitors:
 1. ARTEX penetration signatures (gateway routes, app entry, downstream propagation).
@@ -282,7 +282,7 @@ GATEWAY_4XX_BURST_QUERY = (
     "arbitrary(request_id) AS sample_request_id, arbitrary(start_time) AS sample_time "
     "WHERE x_forwarded_for IS NOT NULL AND x_forwarded_for <> '' AND x_forwarded_for <> '-' "
     "GROUP BY 1, 2, 3, 4, 5 "
-    "HAVING approx_distinct(split_part(path, '?', 1)) >= 20 AND count(*) >= 50 "
+    "HAVING approx_distinct(split_part(path, '?', 1)) >= 15 AND count(*) >= 30 "
     "ORDER BY uniq_paths DESC LIMIT 50"
 )
 
@@ -447,6 +447,20 @@ class ScanWindow:
     end: datetime
     truncated_to_now: bool = False
     custom_range: bool = False
+    slot_key: str = ""
+    mode: str = "hourly"
+
+    @property
+    def effective_slot_key(self) -> str:
+        if self.slot_key:
+            return self.slot_key
+        if self.mode == "hourly":
+            return self.end.strftime("%Y-%m-%d-%H")
+        return self.report_date
+
+    @property
+    def is_formal_schedule(self) -> bool:
+        return self.mode == "hourly" and not self.truncated_to_now and not self.custom_range
 
     @property
     def is_formal_daily(self) -> bool:
@@ -461,6 +475,22 @@ class ScanWindow:
         return int(self.end.timestamp() * 1000)
 
     @property
+    def display_tag(self) -> str:
+        if self.mode == "hourly":
+            return f"{self.end.strftime('%Y-%m-%d')} {self.start.strftime('%H:%M')}~{self.end.strftime('%H:%M')}"
+        if self.mode in {"rolling", "custom"}:
+            return f"{self.start.strftime('%Y-%m-%d %H:%M')}~{self.end.strftime('%H:%M')}"
+        return self.report_date
+
+    @property
+    def span_label(self) -> str:
+        seconds = max(1, int((self.end - self.start).total_seconds()))
+        if seconds % 3600 == 0:
+            return f"近 {seconds // 3600} 小时"
+        minutes = max(1, round(seconds / 60))
+        return f"近 {minutes} 分钟"
+
+    @property
     def label(self) -> str:
         base = f"{self.start.strftime('%Y-%m-%d %H:%M:%S')} ~ {self.end.strftime('%Y-%m-%d %H:%M:%S')} (Asia/Shanghai)"
         return f"{base}（截至执行时刻）" if self.truncated_to_now else base
@@ -470,6 +500,7 @@ def resolve_window(
     *,
     now: datetime | None = None,
     date_str: str | None = None,
+    hours: int | None = None,
     start_iso: str | None = None,
     end_iso: str | None = None,
 ) -> ScanWindow:
@@ -487,6 +518,8 @@ def resolve_window(
             end=end,
             truncated_to_now=False,
             custom_range=True,
+            slot_key=end.strftime("%Y-%m-%d-%H%M"),
+            mode="custom",
         )
 
     if date_str:
@@ -494,23 +527,49 @@ def resolve_window(
             target_day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=TIMEZONE)
         except ValueError as exc:
             raise ValueError("日期格式必须为 YYYY-MM-DD") from exc
-    else:
-        target_day = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        scheduled_end = target_day.replace(hour=12, minute=0, second=0, microsecond=0)
+        scheduled_start = scheduled_end - timedelta(days=1)
+        truncated = False
+        end = scheduled_end
+        if scheduled_end > current:
+            end = current
+            truncated = True
+        if end <= scheduled_start:
+            raise ValueError("当前时间早于扫描窗口起点，请指定更早的 --date 或使用 --start/--end")
+        return ScanWindow(
+            report_date=target_day.strftime("%Y-%m-%d"),
+            start=scheduled_start,
+            end=end,
+            truncated_to_now=truncated,
+            slot_key=target_day.strftime("%Y-%m-%d"),
+            mode="daily",
+        )
 
-    scheduled_end = target_day.replace(hour=12, minute=0, second=0, microsecond=0)
-    scheduled_start = scheduled_end - timedelta(days=1)
-    truncated = False
-    end = scheduled_end
-    if scheduled_end > current:
-        end = current
-        truncated = True
-    if end <= scheduled_start:
-        raise ValueError("当前时间早于扫描窗口起点，请指定更早的 --date 或使用 --start/--end")
+    if hours is not None:
+        if hours <= 0 or hours > 168:
+            raise ValueError("--hours 必须是 1 到 168 之间的整数")
+        start = current - timedelta(hours=hours)
+        return ScanWindow(
+            report_date=current.strftime("%Y-%m-%d"),
+            start=start,
+            end=current,
+            truncated_to_now=False,
+            custom_range=True,
+            slot_key=current.strftime("%Y-%m-%d-%H%M"),
+            mode="rolling",
+        )
+
+    # Default: previous completed 1-hour slot [HH-1:00:00, HH:00:00)
+    scheduled_end = current.replace(minute=0, second=0, microsecond=0)
+    scheduled_start = scheduled_end - timedelta(hours=1)
     return ScanWindow(
-        report_date=target_day.strftime("%Y-%m-%d"),
+        report_date=scheduled_end.strftime("%Y-%m-%d"),
         start=scheduled_start,
-        end=end,
-        truncated_to_now=truncated,
+        end=scheduled_end,
+        truncated_to_now=False,
+        custom_range=False,
+        slot_key=scheduled_end.strftime("%Y-%m-%d-%H"),
+        mode="hourly",
     )
 
 
@@ -2396,15 +2455,19 @@ def analyze_scan(window: ScanWindow, sources: dict[str, dict[str, Any]]) -> dict
     }
 
     return {
-        "schema": "security_daily_scan_v2",
+        "schema": "security_scan_v2",
         "report_date": window.report_date,
+        "slot_key": window.effective_slot_key,
         "generated_at": datetime.now(TIMEZONE).isoformat(timespec="seconds"),
         "window": {
+            "mode": window.mode,
             "start": window.start.isoformat(),
             "end": window.end.isoformat(),
             "start_ms": window.start_ms,
             "end_ms": window.end_ms,
             "label": window.label,
+            "display_tag": window.display_tag,
+            "span_label": window.span_label,
             "truncated_to_now": window.truncated_to_now,
         },
         "status": status,
@@ -2445,7 +2508,7 @@ def _format_code_counts(codes: dict[str, int]) -> str:
     return ", ".join(f"{code}×{cnt}" for code, cnt in codes.items())
 
 
-def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any]) -> None:
+def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any], *, span_label: str = "本窗口") -> None:
     lines.append("")
     lines.append("**三、`pay-service` 支付回调专项统计（单独列出）**")
     lines.append(f"- **回调入口**：`{_escape_md_inline(pay['entrypoint'])}`")
@@ -2455,7 +2518,7 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any]) -
     err_note = f" | 渠道业务报错 **{pay['callback_error_hits']}** 次" if pay["callback_error_hits"] > 0 else ""
     internal_note = f" | 内部测试探测 **{pay['internal_probe_hits']}** 次" if pay["internal_probe_hits"] > 0 else ""
     lines.append(
-        f"- **近 24h 概览**：总回调 **{pay['total_callbacks']}** 次（{pay['channel_count']} 个渠道，2xx/3xx **{pay['total_2xx_3xx']}** / 4xx-5xx **{pay['total_4xx_5xx']}**）"
+        f"- **{span_label}概览**：总回调 **{pay['total_callbacks']}** 次（{pay['channel_count']} 个渠道，2xx/3xx **{pay['total_2xx_3xx']}** / 4xx-5xx **{pay['total_4xx_5xx']}**）"
         f" | 外部攻击/探测 **{pay['external_attack_hits']}** 次{traversal_note}（{pay['external_attack_uniq_ips']} 个独立 IP）{err_note}{internal_note}"
     )
 
@@ -2513,21 +2576,23 @@ def _append_pay_callback_feishu_section(lines: list[str], pay: dict[str, Any]) -
 def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None = None) -> str:
     status = report["status"]
     alert_level = report.get("alert_level", status)
-    report_date = report["report_date"]
-    window_label = report["window"]["label"]
+    window_info = report["window"]
+    display_tag = window_info.get("display_tag") or report["report_date"]
+    span_label = window_info.get("span_label") or "本窗口"
+    window_label = window_info["label"]
     totals = report["totals"]
     sources = report["sources"]
     threats = report.get("all_service_threats", {})
     pay = report.get("pay_service_callbacks", {})
 
     if alert_level == "external_attack":
-        header = f"🚨 **【每日安全扫描与攻击巡检】发现疑似攻击/扫描（{report_date}）**"
+        header = f"🚨 **【生产安全扫描与攻击巡检】发现疑似攻击/扫描（{display_tag}）**"
     elif alert_level == "internal_test_only":
-        header = f"🛡️ **【每日安全扫描与攻击巡检】仅见内部安全测试（{report_date}）**"
+        header = f"🛡️ **【生产安全扫描与攻击巡检】仅见内部安全测试（{display_tag}）**"
     elif status == "clean":
-        header = f"✅ **【每日安全扫描与攻击巡检】未发现攻击（{report_date}）**"
+        header = f"✅ **【生产安全扫描与攻击巡检】未发现攻击（{display_tag}）**"
     else:
-        header = f"⚠️ **【每日安全扫描与攻击巡检】巡检数据源异常（{report_date}）**"
+        header = f"⚠️ **【生产安全扫描与攻击巡检】巡检数据源异常（{display_tag}）**"
 
     lines = [
         header,
@@ -2544,10 +2609,10 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
 
     if status == "clean":
         lines.append(
-            "- **巡检结论**：近 24 小时在生产 TLS `access` 及上海/北京 Istio 网关均未发现 ARTEX 或其他扫描/攻击特征（0 命中）。"
+            f"- **巡检结论**：{span_label}在生产 TLS `access` 及上海/北京 Istio 网关均未发现 ARTEX 或其他扫描/攻击特征（0 命中）。"
         )
         if pay:
-            _append_pay_callback_feishu_section(lines, pay)
+            _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
         lines.append("")
         lines.append("**已核验数据源**")
         for src in sources.values():
@@ -2558,10 +2623,10 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
 
     if status == "degraded":
         lines.append(
-            "- **巡检结论**：部分数据源查询失败或结果不完整，**无法确认今日无 ARTEX 攻击或其他安全扫描**，请检查上述异常后重跑。"
+            f"- **巡检结论**：部分数据源查询失败或结果不完整，**无法确认{span_label}无 ARTEX 攻击或其他安全扫描**，请检查上述异常后重跑。"
         )
         if pay and (pay.get("total_callbacks") or pay.get("attack_groups")):
-            _append_pay_callback_feishu_section(lines, pay)
+            _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
         lines.append("")
         lines.append("**数据源核验状态**")
         for src in sources.values():
@@ -2630,7 +2695,7 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
                     f"  - `{_escape_md_inline(svc['service'])}`（`{_escape_md_inline(svc['host'])}`）：**{svc['hit_count']}** 次{trace_bit}"
                 )
     else:
-        lines.append("- 近 24 小时未发现 ARTEX 渗透特征（0 命中）。")
+        lines.append(f"- {span_label}未发现 ARTEX 渗透特征（0 命中）。")
 
     # Section 2: All-service scan & attack statistics
     lines.append("")
@@ -2688,7 +2753,7 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
 
     # Section 3: Dedicated pay-service payment callback report
     if pay:
-        _append_pay_callback_feishu_section(lines, pay)
+        _append_pay_callback_feishu_section(lines, pay, span_label=span_label)
 
     lines.append("")
     lines.append("**数据源核验**")
@@ -2711,8 +2776,11 @@ def render_feishu_markdown(report: dict[str, Any], *, archive_path: Path | None 
 def render_archive_markdown(report: dict[str, Any]) -> str:
     threats = report.get("all_service_threats", {})
     pay = report.get("pay_service_callbacks", {})
+    window_info = report["window"]
+    display_tag = window_info.get("display_tag") or report["report_date"]
+    span_label = window_info.get("span_label") or "本窗口"
     lines = [
-        f"# 每日安全扫描与攻击巡检报告（{report['report_date']}）",
+        f"# 生产安全扫描与攻击巡检报告（{display_tag}）",
         "",
         f"- **状态**：`{report['status']}` / `{report.get('alert_level', report['status'])}`"
         + ("（存在数据源异常/不完整）" if report["partial"] else ""),
@@ -2771,7 +2839,7 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
                 f"({svc['first_at']} ~ {svc['last_at']}) | HTTP={_format_code_counts(svc['http_codes'])}"
             )
     else:
-        lines.append("近 24 小时未发现 ARTEX 渗透特征（0 命中）。")
+        lines.append(f"{span_label}未发现 ARTEX 渗透特征（0 命中）。")
 
     # Section 2: All-service threats
     lines.extend(["", "## 二、全服务扫描与攻击统计（所有服务）", ""])
@@ -2808,7 +2876,7 @@ def render_archive_markdown(report: dict[str, Any]) -> str:
                 )
             lines.append("")
     else:
-        lines.append("近 24 小时未发现外部扫描或攻击。")
+        lines.append(f"{span_label}未发现外部扫描或攻击。")
 
     int_services = threats.get("internal_test_services", [])
     if int_services:
@@ -2929,7 +2997,8 @@ def _atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None
 
 
 def write_archive(report: dict[str, Any], *, archive_dir: Path = ARCHIVE_DIR, suffix: str = "") -> tuple[Path, Path]:
-    base_name = f"artex-{report['report_date']}{suffix}"
+    slot = report.get("slot_key") or report["report_date"]
+    base_name = f"artex-{slot}{suffix}"
     md_path = archive_dir / f"{base_name}.md"
     json_path = archive_dir / f"{base_name}.json"
     _atomic_write_text(md_path, render_archive_markdown(report), mode=0o644)
@@ -3114,8 +3183,10 @@ def run_monitor(
         md_path, json_path = write_archive(report, archive_dir=archive_dir, suffix=suffix)
         feishu_markdown = render_feishu_markdown(report, archive_path=md_path)
 
+        slot_key = window.effective_slot_key
         delivery: dict[str, Any] = {
             "report_date": window.report_date,
+            "slot_key": slot_key,
             "scan_status": report["status"],
             "alert_level": report.get("alert_level"),
             "archive_md": str(md_path),
@@ -3129,7 +3200,7 @@ def run_monitor(
             return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, exit_code
 
         use_formal_ledger = window.is_formal_daily and not dry_run
-        existing = load_delivery_record(window.report_date, delivery_dir=delivery_dir) if use_formal_ledger else None
+        existing = load_delivery_record(slot_key, delivery_dir=delivery_dir) if use_formal_ledger else None
         if use_formal_ledger and not force_send and existing is not None:
             prev_status = existing.get("status")
             if prev_status == "sent":
@@ -3143,10 +3214,10 @@ def run_monitor(
                 return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, 2
 
         salt = datetime.now(TIMEZONE).isoformat() if (force_send or not use_formal_ledger) else ""
-        idem_key = make_idempotency_key(window.report_date, feishu_markdown, salt=salt)
+        idem_key = make_idempotency_key(slot_key, feishu_markdown, salt=salt)
         delivery["idempotency_key"] = idem_key
         delivery["recipient_open_id"] = notifier.recipient_open_id
-        delivery["formal_daily"] = use_formal_ledger
+        delivery["formal_schedule"] = use_formal_ledger
 
         try:
             sent = notifier.send_markdown(feishu_markdown, idempotency_key=idem_key, dry_run=dry_run)
@@ -3155,9 +3226,9 @@ def run_monitor(
             delivery["error"] = str(exc)
             delivery["attempted_at"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
             if use_formal_ledger:
-                save_delivery_record(window.report_date, delivery, delivery_dir=delivery_dir)
+                save_delivery_record(slot_key, delivery, delivery_dir=delivery_dir)
             elif not dry_run:
-                save_delivery_record(f"{window.report_date}-manual", delivery, delivery_dir=delivery_dir)
+                save_delivery_record(f"{slot_key}-manual", delivery, delivery_dir=delivery_dir)
             return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, 1
 
         delivery["status"] = "dry_run" if dry_run else "sent"
@@ -3165,9 +3236,9 @@ def run_monitor(
         delivery["chat_id"] = sent.get("chat_id")
         delivery["sent_at"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
         if use_formal_ledger:
-            save_delivery_record(window.report_date, delivery, delivery_dir=delivery_dir)
+            save_delivery_record(slot_key, delivery, delivery_dir=delivery_dir)
         elif not dry_run:
-            save_delivery_record(f"{window.report_date}-manual", delivery, delivery_dir=delivery_dir)
+            save_delivery_record(f"{slot_key}-manual", delivery, delivery_dir=delivery_dir)
 
         exit_code = 2 if report["partial"] else 0
         return {**delivery, "report": report, "feishu_markdown": feishu_markdown}, exit_code
@@ -3182,7 +3253,8 @@ def _resolve_binary(explicit: str | None, name: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--date", help="巡检目标日期 YYYY-MM-DD（默认当天，扫描前日 12:00 至当日 12:00）")
+    parser.add_argument("--date", help="按日巡检目标日期 YYYY-MM-DD（扫描前日 12:00 至当日 12:00）")
+    parser.add_argument("--hours", type=int, help="滚动扫描最近 N 小时（1~168；默认扫描上一个整点 1 小时窗口）")
     parser.add_argument("--start", help="自定义窗口起点（ISO-8601，需与 --end 同用）")
     parser.add_argument("--end", help="自定义窗口终点（ISO-8601，需与 --start 同用）")
     parser.add_argument("--recipient", default=DEFAULT_RECIPIENT_OPEN_ID, help="飞书接收人 open_id")
@@ -3192,7 +3264,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mcp-config", default=str(DEFAULT_MCP_CONFIG), help="Grafana MCP 配置文件路径")
     parser.add_argument("--dry-run", action="store_true", help="真实扫描并执行 lark-cli --dry-run，不实际发送")
     parser.add_argument("--no-send", action="store_true", help="仅扫描和归档，不发送飞书消息")
-    parser.add_argument("--force-send", action="store_true", help="忽略当日已发送记录，强制重新发送")
+    parser.add_argument("--force-send", action="store_true", help="忽略当前时段已发送记录，强制重新发送")
     parser.add_argument("--print-message", action="store_true", help="同时将飞书消息正文输出到 stderr")
     return parser
 
@@ -3201,7 +3273,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        window = resolve_window(date_str=args.date, start_iso=args.start, end_iso=args.end)
+        window = resolve_window(
+            date_str=args.date,
+            hours=args.hours,
+            start_iso=args.start,
+            end_iso=args.end,
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
@@ -3252,6 +3329,7 @@ def main(argv: list[str] | None = None) -> int:
     totals = outcome.get("report", {}).get("totals", {})
     summary = {
         "report_date": outcome.get("report_date"),
+        "slot_key": outcome.get("slot_key"),
         "window": outcome.get("report", {}).get("window", {}).get("label"),
         "scan_status": outcome.get("scan_status"),
         "alert_level": outcome.get("alert_level"),

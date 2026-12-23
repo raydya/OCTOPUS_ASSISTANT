@@ -137,22 +137,43 @@ class FakeNotifier:
         }
 
 
-def test_resolve_window_daily_noon_and_pre_noon_truncation():
-    noon_now = datetime(2026, 12, 17, 12, 0, 5, tzinfo=am.TIMEZONE)
-    win = am.resolve_window(now=noon_now)
+def test_resolve_window_hourly_daily_rolling_and_custom():
+    # Default: previous completed 1-hour slot [HH-1:00, HH:00)
+    top_now = datetime(2026, 12, 17, 16, 0, 5, tzinfo=am.TIMEZONE)
+    win = am.resolve_window(now=top_now)
+    assert win.mode == "hourly"
     assert win.report_date == "2026-12-17"
-    assert win.start == datetime(2026, 12, 16, 12, 0, 0, tzinfo=am.TIMEZONE)
-    assert win.end == datetime(2026, 12, 17, 12, 0, 0, tzinfo=am.TIMEZONE)
+    assert win.effective_slot_key == "2026-12-17-16"
+    assert win.start == datetime(2026, 12, 17, 15, 0, 0, tzinfo=am.TIMEZONE)
+    assert win.end == datetime(2026, 12, 17, 16, 0, 0, tzinfo=am.TIMEZONE)
+    assert win.span_label == "近 1 小时"
+    assert win.display_tag == "2026-12-17 15:00~16:00"
     assert win.truncated_to_now is False
-    assert win.is_formal_daily is True
+    assert win.is_formal_schedule is True
 
+    # Midnight rollover cleanly spans 23:00 ~ 00:00 across dates
+    midnight = datetime(2026, 12, 18, 0, 0, 3, tzinfo=am.TIMEZONE)
+    mid_win = am.resolve_window(now=midnight)
+    assert mid_win.start == datetime(2026, 12, 17, 23, 0, 0, tzinfo=am.TIMEZONE)
+    assert mid_win.end == datetime(2026, 12, 18, 0, 0, 0, tzinfo=am.TIMEZONE)
+    assert mid_win.effective_slot_key == "2026-12-18-00"
+
+    # Explicit --date preserves daily 24h window with pre-noon truncation
     morning_now = datetime(2026, 12, 17, 10, 15, 0, tzinfo=am.TIMEZONE)
-    early_win = am.resolve_window(now=morning_now)
+    early_win = am.resolve_window(now=morning_now, date_str="2026-12-17")
+    assert early_win.mode == "daily"
     assert early_win.report_date == "2026-12-17"
     assert early_win.start == datetime(2026, 12, 16, 12, 0, 0, tzinfo=am.TIMEZONE)
     assert early_win.end == morning_now
     assert early_win.truncated_to_now is True
     assert early_win.is_formal_daily is False
+
+    # Rolling --hours N
+    rolling = am.resolve_window(now=top_now, hours=6)
+    assert rolling.mode == "rolling"
+    assert rolling.start == datetime(2026, 12, 17, 10, 0, 5, tzinfo=am.TIMEZONE)
+    assert rolling.end == top_now
+    assert rolling.is_formal_schedule is False
 
     custom = am.resolve_window(
         start_iso="2026-12-16T12:00:00+08:00",
@@ -330,10 +351,10 @@ def test_detected_report_groups_routes_downstream_and_evidence(tmp_path):
     assert "c2b-recycle-platform-service" in md
     assert "55e865ae-9281-9d58-acdf-f1803ae2688b" in md
     assert "8d37ace7543eec62c9584f208eb6d3ec" in md
-    assert (tmp_path / "archive" / "artex-2026-12-17.md").is_file()
-    assert (tmp_path / "archive" / "artex-2026-12-17.json").is_file()
+    assert (tmp_path / "archive" / "artex-2026-12-17-12.md").is_file()
+    assert (tmp_path / "archive" / "artex-2026-12-17-12.json").is_file()
 
-    # Second run on same date is idempotent and does not re-send.
+    # Second run on same hour slot is idempotent and does not re-send.
     outcome2, code2 = am.run_monitor(
         window=win,
         tls_client=tls,
@@ -346,6 +367,22 @@ def test_detected_report_groups_routes_downstream_and_evidence(tmp_path):
     assert code2 == 0
     assert outcome2["status"] == "already_sent"
     assert len(notifier.calls) == 1
+
+    # Next hour slot sends independently without being blocked by the prior hour.
+    next_hour = am.resolve_window(now=datetime(2026, 12, 17, 13, 0, 5, tzinfo=am.TIMEZONE))
+    outcome3, code3 = am.run_monitor(
+        window=next_hour,
+        tls_client=tls,
+        grafana_client=grafana,
+        notifier=notifier,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code3 == 0
+    assert outcome3["status"] == "sent"
+    assert len(notifier.calls) == 2
+    assert (tmp_path / "archive" / "artex-2026-12-17-13.md").is_file()
 
 
 def test_all_service_threats_and_pay_service_callback_report(tmp_path):
@@ -676,7 +713,7 @@ def test_all_service_threats_and_pay_service_callback_report(tmp_path):
     assert "allin-pay/recharge/notify" in md
     assert "jd/tradePay/page" not in md
 
-    archive_md = (tmp_path / "archive" / "artex-2026-12-23.md").read_text(encoding="utf-8")
+    archive_md = (tmp_path / "archive" / "artex-2026-12-23-12.md").read_text(encoding="utf-8")
     assert "## 二、全服务扫描与攻击统计（所有服务）" in archive_md
     assert "## 三、`pay-service` 支付回调专项统计" in archive_md
     assert "deadbeef11112222" in archive_md
@@ -769,7 +806,7 @@ def test_source_failure_is_never_disguised_as_clean(tmp_path):
     assert code == 2
     assert outcome["scan_status"] == "degraded"
     assert outcome["status"] == "sent"
-    assert "无法确认今日无 ARTEX 攻击" in outcome["feishu_markdown"]
+    assert "无法确认近 1 小时无 ARTEX 攻击" in outcome["feishu_markdown"]
     assert "TLS access 查询超时" in outcome["feishu_markdown"]
 
 
@@ -811,13 +848,13 @@ def test_tls_client_reads_file_auto_artifact_on_large_output(tmp_path, monkeypat
     assert rows == [{"topic": "pay-service", "cnt": "3"}]
 
 
-def test_pre_noon_manual_send_does_not_block_formal_noon_run(tmp_path):
-    early_win = am.resolve_window(now=datetime(2026, 12, 17, 10, 15, 0, tzinfo=am.TIMEZONE))
-    noon_win = am.resolve_window(now=datetime(2026, 12, 17, 12, 0, 5, tzinfo=am.TIMEZONE))
+def test_rolling_manual_send_does_not_block_formal_hourly_run(tmp_path):
+    rolling_win = am.resolve_window(now=datetime(2026, 12, 17, 11, 45, 0, tzinfo=am.TIMEZONE), hours=1)
+    hourly_win = am.resolve_window(now=datetime(2026, 12, 17, 12, 0, 5, tzinfo=am.TIMEZONE))
     notifier = FakeNotifier()
 
     first, code1 = am.run_monitor(
-        window=early_win,
+        window=rolling_win,
         tls_client=FakeTlsClient(),
         grafana_client=FakeGrafanaClient(),
         notifier=notifier,
@@ -827,11 +864,11 @@ def test_pre_noon_manual_send_does_not_block_formal_noon_run(tmp_path):
     )
     assert code1 == 0
     assert first["status"] == "sent"
-    assert (tmp_path / "deliveries" / "2026-12-17-manual.json").is_file()
-    assert not (tmp_path / "deliveries" / "2026-12-17.json").exists()
+    assert (tmp_path / "deliveries" / "2026-12-17-1145-manual.json").is_file()
+    assert not (tmp_path / "deliveries" / "2026-12-17-12.json").exists()
 
     second, code2 = am.run_monitor(
-        window=noon_win,
+        window=hourly_win,
         tls_client=FakeTlsClient(),
         grafana_client=FakeGrafanaClient(),
         notifier=notifier,
@@ -842,7 +879,7 @@ def test_pre_noon_manual_send_does_not_block_formal_noon_run(tmp_path):
     assert code2 == 0
     assert second["status"] == "sent"
     assert len(notifier.calls) == 2
-    assert (tmp_path / "deliveries" / "2026-12-17.json").is_file()
+    assert (tmp_path / "deliveries" / "2026-12-17-12.json").is_file()
 
 
 def test_delivery_unknown_blocks_blind_retry(tmp_path):
