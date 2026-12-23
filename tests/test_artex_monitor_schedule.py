@@ -158,6 +158,7 @@ def test_definition_resolves_cli_paths_without_secrets(task):
     assert definition["Label"] == schedule.LABEL
     assert definition["StartCalendarInterval"] == {"Hour": 12, "Minute": 0}
     assert definition["RunAtLoad"] is False
+    assert definition["ProcessType"] == "Standard"
     assert "KeepAlive" not in definition
     assert definition["StandardOutPath"].endswith("/.data/artex-monitor/schedule.stdout.log")
     assert str(lark_bin.absolute().parent) in definition["EnvironmentVariables"]["PATH"]

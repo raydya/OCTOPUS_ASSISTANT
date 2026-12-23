@@ -24,20 +24,61 @@ def _make_grafana_payload(fields, columns, *, status=200, error=None):
 
 
 class FakeTlsClient:
-    def __init__(self, primary_rows=None, top_paths=None, *, complete=True, error=None):
+    def __init__(
+        self,
+        primary_rows=None,
+        top_paths=None,
+        *,
+        scanner_ua_rows=None,
+        exploit_path_rows=None,
+        pay_summary_rows=None,
+        pay_anomaly_rows=None,
+        complete=True,
+        error=None,
+        errors_by_kind=None,
+    ):
         self.primary_rows = primary_rows or []
         self.top_paths = top_paths or []
+        self.scanner_ua_rows = scanner_ua_rows or []
+        self.exploit_path_rows = exploit_path_rows or []
+        self.pay_summary_rows = pay_summary_rows or []
+        self.pay_anomaly_rows = pay_anomaly_rows or []
         self.complete = complete
         self.error = error
+        self.errors_by_kind = errors_by_kind or {}
         self.queries = []
 
+    def _classify(self, sql: str) -> str:
+        if sql == am.TLS_ACCESS_TOP_PATHS_QUERY:
+            return "top_paths"
+        if sql == am.TLS_ACCESS_PRIMARY_QUERY:
+            return "primary"
+        if sql == am.TLS_ACCESS_SCANNER_UA_QUERY:
+            return "scanner_ua"
+        if sql == am.TLS_ACCESS_EXPLOIT_PATH_QUERY:
+            return "exploit_paths"
+        if sql == am.TLS_ACCESS_PAY_CALLBACK_SUMMARY_QUERY:
+            return "pay_summary"
+        if sql == am.TLS_ACCESS_PAY_CALLBACK_ANOMALY_QUERY:
+            return "pay_anomalies"
+        return "primary"
+
     def query(self, sql, window):
-        self.queries.append((sql, window.start_ms, window.end_ms))
+        kind = self._classify(sql)
+        self.queries.append((kind, sql, window.start_ms, window.end_ms))
         if self.error:
             raise am.ScanError(self.error)
-        if "group by topic, host, httpMethod, path" in sql:
-            return self.top_paths, self.complete
-        return self.primary_rows, self.complete
+        if kind in self.errors_by_kind:
+            raise am.ScanError(self.errors_by_kind[kind])
+        mapping = {
+            "primary": self.primary_rows,
+            "top_paths": self.top_paths,
+            "scanner_ua": self.scanner_ua_rows,
+            "exploit_paths": self.exploit_path_rows,
+            "pay_summary": self.pay_summary_rows,
+            "pay_anomalies": self.pay_anomaly_rows,
+        }
+        return mapping[kind], self.complete
 
 
 class FakeGrafanaClient:
@@ -46,15 +87,33 @@ class FakeGrafanaClient:
         self.errors = errors or {}
         self.queries = []
 
+    def _classify(self, tls_query: str) -> str:
+        if tls_query == am.GATEWAY_FALLBACK_QUERY:
+            return "fallback"
+        if tls_query == am.GATEWAY_TOP_PATHS_QUERY:
+            return "top_paths"
+        if tls_query == am.GATEWAY_PRIMARY_QUERY:
+            return "primary"
+        if tls_query == am.GATEWAY_SCANNER_UA_QUERY:
+            return "scanner_ua"
+        if tls_query == am.GATEWAY_EXPLOIT_PATH_QUERY:
+            return "exploit_paths"
+        if tls_query == am.GATEWAY_4XX_BURST_QUERY:
+            return "burst_4xx"
+        if tls_query == am.GATEWAY_PAY_NOTIFY_ANOMALY_QUERY:
+            return "pay_notify"
+        if tls_query == am.GATEWAY_PAY_PROBE_QUERY:
+            return "pay_probe"
+        return "primary"
+
     def query(self, datasource_uid, tls_query, window):
-        self.queries.append((datasource_uid, tls_query, window.start_ms, window.end_ms))
+        kind = self._classify(tls_query)
+        self.queries.append((datasource_uid, kind, tls_query, window.start_ms, window.end_ms))
         if datasource_uid in self.errors:
             raise am.ScanError(self.errors[datasource_uid])
-        if tls_query.startswith("artex |"):
-            return self.responses.get((datasource_uid, "fallback"), [])
-        if "GROUP BY app, authority, route_name, upstream_cluster, method, base_path" in tls_query:
-            return self.responses.get((datasource_uid, "top_paths"), [])
-        return self.responses.get((datasource_uid, "primary"), [])
+        if (datasource_uid, kind) in self.errors:
+            raise am.ScanError(self.errors[(datasource_uid, kind)])
+        return self.responses.get((datasource_uid, kind), [])
 
 
 class FakeNotifier:
@@ -103,7 +162,7 @@ def test_resolve_window_daily_noon_and_pre_noon_truncation():
     assert custom.report_date == "2026-12-17"
 
 
-def test_parse_upstream_service_and_fallback_filter():
+def test_parse_upstream_service_fallback_and_classifiers():
     assert (
         am.parse_upstream_service(
             "outbound|8080|jke-v202612151026277604|gateway-jd.java-service.svc.cluster.local"
@@ -120,6 +179,29 @@ def test_parse_upstream_service_and_fallback_filter():
     filtered = am.filter_suspicious_fallback_rows(rows)
     assert len(filtered) == 1
     assert filtered[0]["path"] == "/probe/artex-check"
+
+    assert am.classify_exploit_path("/pay-service/notification/%252e%252e%252fdefray/supported-bank-query", http_code="200") == (
+        "路径穿越/编码绕过",
+        "critical",
+    )
+    assert am.classify_exploit_path("/golden-gate-service/actuator/env", http_code="200") == (
+        "Actuator/监控敏感端点",
+        "critical",
+    )
+    assert am.classify_pay_callback_channel("/pay-service/notification/baofu/app/notify") == ("baofu", "宝付 (baofu)")
+    assert am.classify_pay_callback_channel("/pay-service-notify/allin-pay/transfer/notify") == ("allin-pay", "通联 (allin-pay)")
+    assert am.classify_pay_callback_channel("/pay-service/notification/%252e%252e%252fdefray/x")[0] == "traversal_escape"
+
+    # Base64 distinctId tokens containing FFuF/w3Af/AWvS must NOT false-positive as scanner UAs
+    pjt_ua = (
+        "Mozilla/5.0 (Linux; Android 16; V2453A) Chrome/138.0 Mobile Safari/537.36 "
+        "appid/pjt407116 distinctId/(bureP+iqc4/FFuFgbKata/w3AfTQNZo/AWvSAkRMCn=)"
+    )
+    assert am.is_genuine_scanner_ua(pjt_ua) is False
+    assert am.is_genuine_scanner_ua("gobuster/3.8.2") is True
+    assert am.is_genuine_scanner_ua("Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)") is True
+    assert am.is_genuine_scanner_ua("ahs-security-test-jdaipts-fanxisheng") is True
+    assert am.is_genuine_scanner_ua("Hello from Palo Alto Networks, find out more about our scans") is True
 
 
 def test_detected_report_groups_routes_downstream_and_evidence(tmp_path):
@@ -240,7 +322,7 @@ def test_detected_report_groups_routes_downstream_and_evidence(tmp_path):
     assert outcome["status"] == "sent"
     assert outcome["message_id"] == "om_msg_1"
     md = outcome["feishu_markdown"]
-    assert "发现疑似攻击" in md
+    assert "发现疑似攻击/扫描" in md
     assert "jdgw-src.aihuishou.com" in md
     assert "gateway-jd-5888" in md
     assert "未经过 WAF（直连源站）" in md
@@ -266,12 +348,396 @@ def test_detected_report_groups_routes_downstream_and_evidence(tmp_path):
     assert len(notifier.calls) == 1
 
 
-def test_clean_scan_still_sends_daily_brief(tmp_path):
-    win = am.resolve_window(now=datetime(2026, 12, 17, 12, 0, 5, tzinfo=am.TIMEZONE))
-    notifier = FakeNotifier()
+def test_all_service_threats_and_pay_service_callback_report(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 23, 12, 0, 10, tzinfo=am.TIMEZONE))
+    tls = FakeTlsClient(
+        scanner_ua_rows=[
+            {
+                "topic": "cooperator-openapi",
+                "host": "cooperator-openapi.aihuishou.com",
+                "userAgent": "ahs-security-test-jdaipts-fanxisheng",
+                "client_ip": "116.196.123.156",
+                "httpMethod": "GET",
+                "httpCode": "200",
+                "cnt": "1432",
+                "first_t": "2026-12-23 11:00:00",
+                "last_t": "2026-12-23 11:30:00",
+                "sample_path": "/cooperator-openapi/shop/%252e%252e/shop/1",
+                "sample_trace": "[aaaa1111bbbb2222,1234],normal",
+            }
+        ],
+        exploit_path_rows=[
+            {
+                "topic": "pay-service",
+                "host": "3rdgate.aihuishou.com",
+                "httpMethod": "GET",
+                "base_path": "/pay-service/notification/%252e%252e%252fdefray/supported-bank-query",
+                "httpCode": "200",
+                "cnt": "1",
+                "uniq_ip": "1",
+                "first_t": "2026-12-23 11:34:00",
+                "last_t": "2026-12-23 11:34:00",
+                "sample_ip": "121.226.17.76",
+                "sample_ua": "Mozilla/5.0 Chrome/120",
+                "sample_path": "/pay-service/notification/%252e%252e%252fdefray/supported-bank-query",
+                "sample_trace": "[deadbeef11112222,9999],normal",
+            },
+            {
+                "topic": "short-url-service",
+                "host": "ahs.pub",
+                "httpMethod": "GET",
+                "base_path": "/short-url-service/redirect/geoserver/ows",
+                "httpCode": "200",
+                "cnt": "4",
+                "uniq_ip": "2",
+                "first_t": "2026-12-23 09:00:00",
+                "last_t": "2026-12-23 10:00:00",
+                "sample_ip": "106.15.38.60",
+                "sample_ua": "Mozilla/5.0 Chrome/59",
+                "sample_path": "/short-url-service/redirect/geoserver/ows",
+                "sample_trace": "[feedface33334444,8888],normal",
+            },
+        ],
+        pay_summary_rows=[
+            {
+                "host": "3rdgate.aihuishou.com",
+                "httpMethod": "POST",
+                "base_path": "/pay-service/notification/baofu/app/notify",
+                "httpCode": "200",
+                "cnt": "9825",
+                "uniq_ip": "2",
+                "sample_ua": "Apache-HttpClient/4.5.14",
+                "first_t": "2026-12-22 12:01:00",
+                "last_t": "2026-12-23 11:59:00",
+            },
+            {
+                "host": "3rdgate.aihuishou.com",
+                "httpMethod": "POST",
+                "base_path": "/pay-service/notification/allin-pay/transfer/notify",
+                "httpCode": "200",
+                "cnt": "6450",
+                "uniq_ip": "4",
+                "sample_ua": "Apache-HttpClient/4.5.13",
+                "first_t": "2026-12-22 12:02:00",
+                "last_t": "2026-12-23 11:58:00",
+            },
+            # Internal BI decrypt must be excluded from payment callback totals
+            {
+                "host": "3rdgate-bi.aihuishou.com",
+                "httpMethod": "POST",
+                "base_path": "/pay-service/decryption/decrypt",
+                "httpCode": "200",
+                "cnt": "67",
+                "uniq_ip": "1",
+                "sample_ua": "Apache-HttpClient/4.5.6",
+                "first_t": "2026-12-23 08:00:00",
+                "last_t": "2026-12-23 08:05:00",
+            },
+        ],
+        pay_anomaly_rows=[
+            {
+                "host": "3rdgate.aihuishou.com",
+                "httpMethod": "GET",
+                "path": "/pay-service/notification/%252e%252e%252fdefray/supported-bank-query",
+                "httpCode": "200",
+                "responseCode": "200",
+                "client_ip": "121.226.17.76",
+                "userAgent": "Mozilla/5.0 Chrome/120",
+                "cnt": "1",
+                "first_t": "2026-12-23 11:34:00",
+                "last_t": "2026-12-23 11:34:00",
+                "sample_trace": "[deadbeef11112222,9999],normal",
+                "sample_request_id": "-",
+            },
+            {
+                "host": "3rdgate-bi.aihuishou.com",
+                "httpMethod": "POST",
+                "path": "/pay-service/decryption/decrypt",
+                "httpCode": "200",
+                "responseCode": "200",
+                "client_ip": "10.196.208.31",
+                "userAgent": "Apache-HttpClient/4.5.6",
+                "cnt": "67",
+                "first_t": "2026-12-23 08:00:00",
+                "last_t": "2026-12-23 08:05:00",
+                "sample_trace": "-",
+                "sample_request_id": "-",
+            },
+            {
+                "host": "silk-road.aihuishou.com",
+                "httpMethod": "POST",
+                "path": "/pay-service/currency-list",
+                "httpCode": "200",
+                "responseCode": "200",
+                "client_ip": "-",
+                "userAgent": "Apache-HttpClient/4.5.13",
+                "cnt": "2",
+                "first_t": "2026-12-23 09:00:00",
+                "last_t": "2026-12-23 09:01:00",
+                "sample_trace": "-",
+                "sample_request_id": "-",
+            },
+        ],
+    )
+    grafana = FakeGrafanaClient(
+        responses={
+            ("afz77qtgxm48wb", "scanner_ua"): [
+                {
+                    "app": "",
+                    "authority": "golden-gate.aihuishou.com",
+                    "route_name": "null",
+                    "upstream_cluster": "null",
+                    "user_agent": "gobuster/3.8.2",
+                    "client_ip": "172.30.176.111",
+                    "response_code": "404",
+                    "status_code": "",
+                    "cnt": "4752",
+                    "no_waf_cnt": "4752",
+                    "first_ms": "1797993400000",
+                    "last_ms": "1798005663000",
+                    "sample_method": "GET",
+                    "sample_path": "/.git/index",
+                    "sample_request_id": "req-gobuster-1",
+                },
+                {
+                    "app": "",
+                    "authority": "golden-gate.aihuishou.com",
+                    "route_name": "golden-gate-route",
+                    "upstream_cluster": "outbound|8080||golden-gate-service.java-service.svc.cluster.local",
+                    "user_agent": "ahs-security-test-jdaipts-fanxisheng",
+                    "client_ip": "172.30.176.131",
+                    "response_code": "200",
+                    "status_code": "200",
+                    "cnt": "200",
+                    "no_waf_cnt": "200",
+                    "first_ms": "1797993400000",
+                    "last_ms": "1798005663000",
+                    "sample_method": "GET",
+                    "sample_path": "/golden-gate-service/actuator/env",
+                    "sample_request_id": "req-sec-1",
+                },
+            ],
+            ("afz77qtgxm48wb", "burst_4xx"): [
+                {
+                    "client_ip": "172.30.176.131",
+                    "app": "",
+                    "authority": "golden-gate.aihuishou.com",
+                    "upstream_cluster": "null",
+                    "response_code": "404",
+                    "cnt": "75302",
+                    "uniq_paths": "47527",
+                    "no_waf_cnt": "75302",
+                    "first_ms": "1797940687322",
+                    "last_ms": "1798005663629",
+                    "sample_ua": "Mozilla/5.0 Chrome/100",
+                    "sample_path": "/w/api.php",
+                    "sample_request_id": "req-burst-1",
+                }
+            ],
+            ("dfxosjify1og0e", "pay_notify"): [
+                # Active double-encoded path traversal on 3rdgate
+                {
+                    "app": "third-gateway",
+                    "authority": "3rdgate.aihuishou.com",
+                    "route_name": "pay-service-1174",
+                    "upstream_cluster": "outbound|8080|v1|pay-service.java-service.svc.cluster.local",
+                    "method": "GET",
+                    "path": "/pay-service-notify/..%252fdefray/supported-bank-query",
+                    "response_code": "500",
+                    "status_code": "200",
+                    "client_ip": "121.226.17.85",
+                    "user_agent": "Mozilla/5.0 Chrome/120",
+                    "cnt": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798004220085",
+                    "last_ms": "1798004220085",
+                    "sample_request_id": "req-pay-trav-1",
+                },
+                # Deprecated endpoint + TESTMCH GET enumeration
+                {
+                    "app": "third-gateway",
+                    "authority": "3rdgate.aihuishou.com",
+                    "route_name": "pay-service-1174",
+                    "upstream_cluster": "outbound|8080|v1|pay-service.java-service.svc.cluster.local",
+                    "method": "GET",
+                    "path": "/pay-service-notify/ping-an/bank/quickPay",
+                    "response_code": "200",
+                    "status_code": "405",
+                    "client_ip": "220.201.83.107",
+                    "user_agent": "Mozilla/5.0 Chrome/139.0.0.0",
+                    "cnt": "1",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798008309287",
+                    "last_ms": "1798008309287",
+                    "sample_request_id": "req-pay-quick-1",
+                },
+                # Legitimate JD browser redirect (must be ignored!)
+                {
+                    "app": "third-gateway",
+                    "authority": "3rdgate.aihuishou.com",
+                    "route_name": "pay-service-1174",
+                    "upstream_cluster": "outbound|8080|v1|pay-service.java-service.svc.cluster.local",
+                    "method": "POST",
+                    "path": "/pay-service-notify/jd/tradePay/page/111209020036/abc",
+                    "response_code": "302",
+                    "status_code": "200",
+                    "client_ip": "1.198.215.170",
+                    "user_agent": "Mozilla/5.0 Android Chrome/114",
+                    "cnt": "5",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1797942528629",
+                    "last_ms": "1797965662880",
+                    "sample_request_id": "req-jd-legit",
+                },
+                # Normal AllinPay business error 500 (must go to callback_error_summary, NOT attack!)
+                {
+                    "app": "third-gateway",
+                    "authority": "3rdgate.aihuishou.com",
+                    "route_name": "pay-service-1174",
+                    "upstream_cluster": "outbound|8080|v1|pay-service.java-service.svc.cluster.local",
+                    "method": "POST",
+                    "path": "/pay-service-notify/allin-pay/recharge/notify",
+                    "response_code": "200",
+                    "status_code": "500",
+                    "client_ip": "117.184.121.4",
+                    "user_agent": "Apache-HttpClient/4.5.13",
+                    "cnt": "18",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1797923452681",
+                    "last_ms": "1798006184529",
+                    "sample_request_id": "req-allin-err",
+                },
+            ],
+            ("dfxosjify1og0e", "pay_probe"): [
+                {
+                    "app": "third-gateway",
+                    "authority": "3rdgate.aihuishou.com",
+                    "route_name": "null",
+                    "upstream_cluster": "null",
+                    "method": "GET",
+                    "base_path": "/pay-service/defray/detail/999999",
+                    "response_code": "404",
+                    "status_code": "",
+                    "client_ip": "114.216.229.178",
+                    "user_agent": "Mozilla/5.0 Chrome/120",
+                    "cnt": "2",
+                    "no_waf_cnt": "0",
+                    "first_ms": "1798003918856",
+                    "last_ms": "1798003918856",
+                    "sample_path": "/pay-service/defray/detail/999999",
+                    "sample_request_id": "req-pay-probe-1",
+                }
+            ],
+        }
+    )
+
     outcome, code = am.run_monitor(
         window=win,
-        tls_client=FakeTlsClient(),
+        tls_client=tls,
+        grafana_client=grafana,
+        notifier=None,
+        no_send=True,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code == 0
+    report = outcome["report"]
+    assert report["status"] == "detected"
+    assert report["alert_level"] == "external_attack"
+
+    # All-service separation: external vs internal security tests
+    threats = report["all_service_threats"]
+    ext_names = [item["service"] for item in threats["external_services"]]
+    int_names = [item["service"] for item in threats["internal_test_services"]]
+    assert "pay-service" in ext_names
+    assert "golden-gate-service" in ext_names
+    assert "short-url-service" in ext_names
+    assert "cooperator-openapi" in int_names
+    assert "golden-gate-service" in int_names
+    # pay-service critical traversal must rank at top
+    assert ext_names[0] == "pay-service"
+
+    # Dedicated pay-service payment callback metrics
+    pay = report["pay_service_callbacks"]
+    assert pay["total_callbacks"] == 9825 + 6450  # internal BI decrypt excluded
+    assert pay["path_traversal_hits"] == 2  # 1 app + 1 gw
+    assert pay["external_attack_hits"] == 5  # 2 traversal + 1 quickPay + 2 gateway 404 probe (legit JD 302 & AllinPay 500 excluded)
+    assert pay["callback_error_hits"] == 18
+    assert len(pay["callback_error_summary"]) == 1
+
+    md = outcome["feishu_markdown"]
+    assert "全服务扫描与攻击统计（所有服务）" in md
+    assert "`pay-service` 支付回调专项统计（单独列出）" in md
+    assert "路径穿越绕过" in md
+    assert "宝付 (baofu)" in md
+    assert "通联 (allin-pay)" in md
+    assert "内部安全测试" in md
+    assert "allin-pay/recharge/notify" in md
+    assert "jd/tradePay/page" not in md
+
+    archive_md = (tmp_path / "archive" / "artex-2026-12-23.md").read_text(encoding="utf-8")
+    assert "## 二、全服务扫描与攻击统计（所有服务）" in archive_md
+    assert "## 三、`pay-service` 支付回调专项统计" in archive_md
+    assert "deadbeef11112222" in archive_md
+
+
+def test_internal_test_only_uses_distinct_alert_level(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 23, 12, 0, 5, tzinfo=am.TIMEZONE))
+    tls = FakeTlsClient(
+        scanner_ua_rows=[
+            {
+                "topic": "dubai-gateway",
+                "host": "dubai.aihuishou.com",
+                "userAgent": "ahs-security-test-jdaipts-fanxisheng",
+                "client_ip": "116.196.123.156",
+                "httpMethod": "GET",
+                "httpCode": "404",
+                "cnt": "20",
+                "first_t": "2026-12-23 11:00:00",
+                "last_t": "2026-12-23 11:05:00",
+                "sample_path": "/dubai/test",
+                "sample_trace": "[1111222233334444,1],normal",
+            }
+        ]
+    )
+    outcome, code = am.run_monitor(
+        window=win,
+        tls_client=tls,
+        grafana_client=FakeGrafanaClient(),
+        notifier=None,
+        no_send=True,
+        archive_dir=tmp_path / "archive",
+        delivery_dir=tmp_path / "deliveries",
+        runtime_dir=tmp_path / "runtime",
+    )
+    assert code == 0
+    assert outcome["report"]["status"] == "detected"
+    assert outcome["report"]["alert_level"] == "internal_test_only"
+    assert "仅见内部安全测试" in outcome["feishu_markdown"]
+
+
+def test_clean_scan_still_sends_daily_brief_with_pay_callback_stats(tmp_path):
+    win = am.resolve_window(now=datetime(2026, 12, 17, 12, 0, 5, tzinfo=am.TIMEZONE))
+    notifier = FakeNotifier()
+    tls = FakeTlsClient(
+        pay_summary_rows=[
+            {
+                "host": "3rdgate.aihuishou.com",
+                "httpMethod": "POST",
+                "base_path": "/pay-service/notification/wechat/v3/pay/1231712802",
+                "httpCode": "200",
+                "cnt": "1428",
+                "uniq_ip": "8",
+                "sample_ua": "Mozilla/4.0",
+                "first_t": "2026-12-16 12:00:00",
+                "last_t": "2026-12-17 11:59:00",
+            }
+        ]
+    )
+    outcome, code = am.run_monitor(
+        window=win,
+        tls_client=tls,
         grafana_client=FakeGrafanaClient(),
         notifier=notifier,
         archive_dir=tmp_path / "archive",
@@ -283,6 +749,8 @@ def test_clean_scan_still_sends_daily_brief(tmp_path):
     assert outcome["status"] == "sent"
     assert "未发现攻击" in outcome["feishu_markdown"]
     assert "0 命中" in outcome["feishu_markdown"]
+    assert "`pay-service` 支付回调专项统计（单独列出）" in outcome["feishu_markdown"]
+    assert "微信支付 (wechat)" in outcome["feishu_markdown"]
     assert len(notifier.calls) == 1
 
 
@@ -303,6 +771,44 @@ def test_source_failure_is_never_disguised_as_clean(tmp_path):
     assert outcome["status"] == "sent"
     assert "无法确认今日无 ARTEX 攻击" in outcome["feishu_markdown"]
     assert "TLS access 查询超时" in outcome["feishu_markdown"]
+
+
+def test_tls_client_reads_file_auto_artifact_on_large_output(tmp_path, monkeypatch):
+    def fake_run(argv, **kwargs):
+        out_dir = argv[argv.index("--output-dir") + 1]
+        art_file = tmp_path / "artifact.json"
+        assert str(out_dir).startswith(str(tmp_path))
+        art_file.write_text(
+            json.dumps(
+                {
+                    "status": "success",
+                    "data": {
+                        "ResultStatus": "complete",
+                        "AnalysisResult": {"Data": [{"topic": "pay-service", "cnt": "3"}]},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "status": "success",
+                    "data": None,
+                    "artifacts": [{"format": "json", "path": str(art_file)}],
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(am.subprocess, "run", fake_run)
+    client = am.TlsAccessClient(ve_binary="/usr/local/bin/ve", output_base_dir=tmp_path)
+    win = am.resolve_window(now=datetime(2026, 12, 17, 12, 0, 0, tzinfo=am.TIMEZONE))
+    rows, complete = client.query("userAgent: artex | select 1", win)
+    assert complete is True
+    assert rows == [{"topic": "pay-service", "cnt": "3"}]
 
 
 def test_pre_noon_manual_send_does_not_block_formal_noon_run(tmp_path):
@@ -369,7 +875,11 @@ def test_delivery_unknown_blocks_blind_retry(tmp_path):
     assert len(ok_notifier.calls) == 0
 
 
-def test_grafana_client_parses_frames_and_rejects_errors():
+def test_grafana_client_parses_frames_rejects_errors_and_bypasses_intranet_proxy():
+    assert am._should_bypass_proxy("https://grafana.aihuishou.com") is True
+    assert am._should_bypass_proxy("https://tls-cn-shanghai.volces.com") is True
+    assert am._should_bypass_proxy("https://grafana.example.com") is False
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer secret-token"
         body = json.loads(request.content)

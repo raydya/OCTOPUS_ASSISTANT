@@ -1,6 +1,6 @@
 # Octopus Assistant
 
-Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书只读工作台，并附带本机独立的运维监听与定时脚本（平台服务清单更新、每日 ARTEX 渗透巡检、`【PRO】SRE 告警` 常驻监听与自动根因分析）。
+Python 3.12 + FastAPI + PostgreSQL + Docker 的个人飞书只读工作台，并附带本机独立的运维监听与定时脚本（平台服务清单更新、每日全服务安全扫描与 `pay-service` 支付回调专项巡检、`【PRO】SRE 告警` 常驻监听与自动根因分析）。
 
 工作台仅提供个人会话与审批的只读同步和查阅，**不包含**即时状态卡片提醒、超时电话加急、DMS 卡片审查或后台自动审批功能，不会自动向本人或他人发消息、拨打电话或提交审批。
 
@@ -99,13 +99,16 @@ docker compose stop
 
 运行结果和日志保存在 `.data/platform-services/`，不会提交本地认证或运行快照。文档由脚本生成，团队归属应在 Crane 修改。
 
-## 每日 ARTEX 渗透巡检与飞书汇报
+## 每日安全扫描与 `pay-service` 支付回调专项巡检
 
-本机独立 LaunchAgent `com.octopus.assistant.artex-monitor` 每天北京时间 **12:00** 自动扫描过去 24 小时（前日 `12:00` 至当日 `12:00`）的生产日志，检查是否出现 ARTEX 渗透扫描流量，并将结果通过已配置的 `lark-cli` 机器人身份私聊发送给本人：
+本机独立 LaunchAgent `com.octopus.assistant.artex-monitor` 每天北京时间 **12:00** 自动扫描过去 24 小时（前日 `12:00` 至当日 `12:00`）的生产日志，覆盖 **ARTEX 渗透、全服务扫描/漏洞探测/目录爆破以及 `pay-service` 支付回调专项统计**，并将结果通过已配置的 `lark-cli` 机器人身份私聊发送给本人：
 
-- **覆盖数据源**：生产 TLS `access`（`ve volclog`，Topic `ba3aa770-1d4f-449c-85e2-b6524ee1fe2f`）以及 Grafana 上的上海 / 北京 Istio 网关 TLS 数据源（`dfxosjify1og0e` / `afz77qtgxm48wb`）。
-- **消息内容**：发现命中时列出被攻击线路（公网入口域名 → Istio 网关与路由 → 上游服务、WAF 经过/绕过状态、穿透波及的内部下游服务、Top 探测路径）及代表性原始日志证据（时间戳、方法与路径、状态码、来源 IP、UA 变体、`request_id` / `trace`）；0 命中时发送简报确认巡检正常；若任意数据源查询失败或结果不完整，明确告警且不伪装为 0 命中。
-- **凭据与落盘**：复用本机 `ve`、`lark-cli` 及 `~/.gemini/config/mcp_config.json` 中的 Grafana 配置，不把任何密钥写入代码或 plist；每日完整报告归档在 `tmp/artex-monitor/artex-YYYY-MM-DD.{md,json}`，调度日志与幂等投递记录保存在 `.data/artex-monitor/`。
+- **覆盖数据源**：生产 TLS `access`（`ve volclog`，Topic `ba3aa770-1d4f-449c-85e2-b6524ee1fe2f`，自动使用 `--output-dir` 承接大结果）以及 Grafana 上的上海 / 北京 Istio 网关 TLS 数据源（`dfxosjify1og0e` / `afz77qtgxm48wb`，内网域名自动绕过本机代理）。
+- **监控维度**：
+  1. **ARTEX 专项渗透**：公网入口域名 → Istio 网关与路由 → 上游服务、WAF 经过/绕过状态、穿透波及内部下游服务及代表性证据。
+  2. **全服务扫描与攻击统计（所有服务）**：识别常见扫描器与红队 UA（`gobuster`/`nmap`/`sqlmap`/`nikto`/`nuclei`/`zgrab`/`censys`/`paloaltonetworks` 等）、双/单编码路径穿越（`%252e`/`..%252f`/`%2e%2e`）、敏感端点/漏洞路径探测（`actuator/{env,heapdump,beans,mappings}`、`/stats/prometheus`、`/.env`、`/.git`、`wp-*`/`phpmyadmin`/`geoserver`/`nacos`/`druid`/`swagger`/`jndi:`/`etc/passwd`）及高频多路径 4xx 目录爆破；自动区分**外部攻击/扫描**与**内部安全测试**（如 `ahs-security-test-*`），按风险等级和是否出现 `HTTP 200` 穿透排序汇总所有受影响服务。
+  3. **`pay-service` 支付回调专项统计（单独列出）**：同时核验网关入口（`3rdgate.aihuishou.com` `third-gateway` 路由 `pay-service-1174` `/pay-service-notify/`）与 `pay-service` 应用日志（`/pay-service/notification/`），前置告警路径穿越绕过、疑似伪造 POST、非 POST 枚举回调接口、已废弃/`TESTMCH` 探测及网关拦截的 `/pay-service/*` 探测，单独归类正常支付渠道的业务报错（如 `status_code=500`），并按支付渠道（宝付/通联/平安/京东/微信/支付宝等）汇总近 24h 回调量与来源 IP。
+- **容错与归档**：复用本机 `ve`、`lark-cli` 及 `~/.gemini/config/mcp_config.json` 中的 Grafana 配置，不把任何密钥写入代码或 plist；若任意数据源或子查询失败/不完整，明确告警且不伪装为 0 命中；每日完整明细归档在 `tmp/artex-monitor/artex-YYYY-MM-DD.{md,json}`，调度日志与幂等投递记录保存在 `.data/artex-monitor/`。
 
 ```bash
 # 试跑扫描并预览飞书消息（不实际发消息）

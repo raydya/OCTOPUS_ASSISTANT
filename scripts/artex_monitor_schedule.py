@@ -1,4 +1,4 @@
-"""Manage the daily 12:00 Asia/Shanghai ARTEX penetration scan LaunchAgent on this Mac."""
+"""Manage the daily 12:00 Asia/Shanghai security & pay-service callback scan LaunchAgent on this Mac."""
 
 from __future__ import annotations
 
@@ -241,7 +241,7 @@ def make_definition(
         },
         "StartCalendarInterval": dict(SCHEDULE),
         "RunAtLoad": False,
-        "ProcessType": "Background",
+        "ProcessType": "Standard",
         "StandardOutPath": str(runtime / "schedule.stdout.log"),
         "StandardErrorPath": str(runtime / "schedule.stderr.log"),
     }
