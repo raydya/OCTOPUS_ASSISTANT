@@ -1,3 +1,5 @@
+name: octopus-assistant
+
 x-runtime-environment: &runtime-environment
   # Explicit fields keep the migration owner's credential out of app and worker.
   DATABASE_URL: ${DATABASE_URL:?Configure the shared PG runtime connection in .env}
